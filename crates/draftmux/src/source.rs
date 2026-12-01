@@ -1,10 +1,11 @@
 //! Reading a handed-off session file: its format, working directory and the
-//! pi profile it belongs to.
+//! pi or omp profile it belongs to.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use draftmux_pi_profiles::OmpProfile;
 use draftmux_storage::SourceKind;
 use serde_json::Value;
 
@@ -15,15 +16,21 @@ pub struct SessionInfo {
     pub cwd: PathBuf,
 }
 
-/// pi files start with a `{"type":"session","version":…}` header holding the
-/// cwd. Claude Code lines carry `uuid` and `sessionId`, often after
-/// bookkeeping lines that don't; the latest `cwd` wins. Unparseable lines are
-/// skipped, since the source session may be mid-write.
-pub fn inspect(path: &Path) -> Result<SessionInfo> {
+/// pi and omp files start with a `{"type":"session","version":…}` header
+/// holding the cwd; omp keeps a `{"type":"title"}` line ahead of it, which
+/// it rewrites in place. A session is omp's when it has that line or lives
+/// in one of the user's omp profiles (`home`), since omp writes the title
+/// only once it has one. Nothing after the header is read, so entry types
+/// only omp writes (`session_activation`, `credential_pin`, …) don't
+/// matter. Claude Code lines carry `uuid` and `sessionId`, often after
+/// bookkeeping lines that don't; the latest `cwd` wins. Unparseable lines
+/// are skipped, since the source session may be mid-write.
+pub fn inspect(path: &Path, home: &Path) -> Result<SessionInfo> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut claude = false;
     let mut cwd = None;
     let mut first = true;
+    let mut titled = false;
     // Byte lines, so a final line cut off mid-character is skipped like any
     // other unparseable line.
     for line in BufReader::new(file).split(b'\n') {
@@ -35,8 +42,17 @@ pub fn inspect(path: &Path) -> Result<SessionInfo> {
             first = false;
             continue;
         };
+        if first && value["type"] == "title" {
+            titled = true;
+            continue;
+        }
         if std::mem::take(&mut first) && value["type"] == "session" {
-            return pi_header(&value, path);
+            let kind = if titled || in_omp_profile(path, home) {
+                SourceKind::Omp
+            } else {
+                SourceKind::Pi
+            };
+            return session_header(&value, path, kind);
         }
         claude |= value.get("uuid").is_some() && value.get("sessionId").is_some();
         if let Some(dir) = value["cwd"].as_str() {
@@ -45,7 +61,7 @@ pub fn inspect(path: &Path) -> Result<SessionInfo> {
     }
     if !claude {
         bail!(
-            "{} is neither a pi session nor a Claude Code transcript",
+            "{} is neither a pi or omp session nor a Claude Code transcript",
             path.display()
         );
     }
@@ -56,14 +72,25 @@ pub fn inspect(path: &Path) -> Result<SessionInfo> {
     })
 }
 
+/// Whether `path` is in one of the omp profiles in `home`.
+fn in_omp_profile(path: &Path, home: &Path) -> bool {
+    draftmux_pi_profiles::detect_omp(home)
+        .iter()
+        .any(|profile| path.starts_with(&profile.dir))
+}
+
 /// pi's `--fork` copies entries unmigrated while stamping v3, so older
 /// sessions are refused.
-fn pi_header(header: &Value, path: &Path) -> Result<SessionInfo> {
+fn session_header(header: &Value, path: &Path, kind: SourceKind) -> Result<SessionInfo> {
     let version = header["version"].as_u64().unwrap_or(1);
     if version < 3 {
+        let agent = match kind {
+            SourceKind::Omp => "omp",
+            _ => "pi",
+        };
         bail!(
-            "{} is a version {version} pi session; Draftmux needs version 3 or later \
-             (open it once in a current pi to migrate it)",
+            "{} is a version {version} {agent} session; Draftmux needs version 3 or later \
+             (open it once in a current {agent} to migrate it)",
             path.display()
         );
     }
@@ -71,7 +98,7 @@ fn pi_header(header: &Value, path: &Path) -> Result<SessionInfo> {
         .as_str()
         .with_context(|| format!("{} has no cwd in its session header", path.display()))?;
     Ok(SessionInfo {
-        kind: SourceKind::Pi,
+        kind,
         cwd: cwd.into(),
     })
 }
@@ -124,6 +151,100 @@ pub fn settings_profile(settings: Option<&Path>, home: &Path) -> PathBuf {
     draftmux_settings::default_profile(home)
 }
 
+/// The omp profile a draft on omp runs in: the `--omp-profile` flag, else
+/// the profile that wrote `omp_source`, the omp session the draft
+/// continues, else the profile the directory settings give (`settings`).
+/// The flag is a profile name (`~/.omp/profiles/<name>/agent`) or, when it
+/// has more than one component or starts with `~`, a profile's agent
+/// folder. An omp source in no profile's sessions folder falls back to the
+/// settings.
+pub fn resolve_omp_profile(
+    flag: Option<&Path>,
+    omp_source: Option<&Path>,
+    settings: Option<&Path>,
+    home: &Path,
+) -> Result<OmpProfile> {
+    let profiles = draftmux_pi_profiles::detect_omp(home);
+    if let Some(flag) = flag {
+        if let Some(name) = profile_name(flag) {
+            return profiles
+                .into_iter()
+                .find(|profile| profile.name.as_deref() == Some(name))
+                .with_context(|| {
+                    format!(
+                        "omp has no profile named {name}; run `omp --profile {name}` once to \
+                         create it, or pass the profile's agent folder"
+                    )
+                });
+        }
+        let dir = draftmux_settings::expand_home(flag, home);
+        let dir = std::path::absolute(&dir)
+            .with_context(|| format!("resolving omp profile {}", dir.display()))?;
+        if !dir.is_dir() {
+            bail!("omp profile {} is not a directory", dir.display());
+        }
+        return Ok(omp_profile_at(dir, profiles));
+    }
+    if let Some(source) = omp_source {
+        if let Some(profile) = profiles
+            .iter()
+            .find(|profile| source.starts_with(profile.dir.join("sessions")))
+        {
+            return Ok(profile.clone());
+        }
+        // A profile run with `PI_CODING_AGENT_DIR` from a folder of its own:
+        // `<profile>/sessions/<cwd slug>/<file>`.
+        if let Some(dir) = source
+            .parent()
+            .and_then(Path::parent)
+            .filter(|sessions| sessions.file_name().is_some_and(|name| name == "sessions"))
+            .and_then(Path::parent)
+        {
+            return Ok(OmpProfile {
+                dir: dir.to_owned(),
+                name: None,
+            });
+        }
+    }
+    Ok(settings_omp_profile(settings, home))
+}
+
+/// The omp profile the directory settings give (`settings`) if it is a
+/// folder, else omp's default profile. A folder of one of the user's named
+/// profiles runs as that profile.
+pub fn settings_omp_profile(settings: Option<&Path>, home: &Path) -> OmpProfile {
+    let dir = match settings {
+        Some(dir) if dir.is_dir() => dir.to_owned(),
+        Some(dir) => {
+            eprintln!(
+                "draftmux: omp profile {} from settings is not a directory; using the default",
+                dir.display()
+            );
+            draftmux_settings::default_omp_profile(home)
+        }
+        None => draftmux_settings::default_omp_profile(home),
+    };
+    omp_profile_at(dir, draftmux_pi_profiles::detect_omp(home))
+}
+
+/// The profile among `profiles` whose agent folder is `dir`, else an
+/// unnamed one run with `PI_CODING_AGENT_DIR`.
+fn omp_profile_at(dir: PathBuf, profiles: Vec<OmpProfile>) -> OmpProfile {
+    profiles
+        .into_iter()
+        .find(|profile| profile.dir == dir)
+        .unwrap_or(OmpProfile { dir, name: None })
+}
+
+/// `flag` as an omp profile name: a single plain component, not `~`.
+fn profile_name(flag: &Path) -> Option<&str> {
+    let mut components = flag.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(name)), None) if name != "~" => name.to_str(),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -149,7 +270,7 @@ mod tests {
                 "\n",
             ),
         );
-        let info = inspect(&path).unwrap();
+        let info = inspect(&path, dir.path()).unwrap();
         assert_eq!(info.kind, SourceKind::Pi);
         assert_eq!(info.cwd, Path::new("/repo"));
     }
@@ -164,7 +285,7 @@ mod tests {
         );
         let v1 = write(dir.path(), "v1.jsonl", r#"{"type":"session","cwd":"/r"}"#);
         for path in [v2, v1] {
-            let err = inspect(&path).unwrap_err().to_string();
+            let err = inspect(&path, dir.path()).unwrap_err().to_string();
             assert!(err.contains("needs version 3"), "{err}");
         }
     }
@@ -185,7 +306,7 @@ mod tests {
                 r#"{"type":"assistant","uuid":"3","par"#,
             ),
         );
-        let info = inspect(&path).unwrap();
+        let info = inspect(&path, dir.path()).unwrap();
         assert_eq!(info.kind, SourceKind::Claude);
         assert_eq!(info.cwd, Path::new("/b"));
     }
@@ -196,7 +317,7 @@ mod tests {
         let mut contents = br#"{"type":"user","uuid":"1","sessionId":"s","cwd":"/a"}"#.to_vec();
         contents.extend_from_slice(b"\n{\"type\":\"assistant\",\"text\":\"\xe2\x82");
         let path = write(dir.path(), "c.jsonl", contents);
-        assert_eq!(inspect(&path).unwrap().cwd, Path::new("/a"));
+        assert_eq!(inspect(&path, dir.path()).unwrap().cwd, Path::new("/a"));
     }
 
     #[test]
@@ -210,8 +331,132 @@ mod tests {
             r#"{"type":"user","uuid":"1","sessionId":"s"}"#,
         );
         for path in [empty, other, no_cwd] {
-            assert!(inspect(&path).is_err(), "{} accepted", path.display());
+            assert!(
+                inspect(&path, dir.path()).is_err(),
+                "{} accepted",
+                path.display()
+            );
         }
+    }
+
+    /// The start of a real omp 19.4.0 session, contents stripped: the title
+    /// line omp rewrites in place, the header and entries pi doesn't write.
+    const OMP_SESSION: &str = concat!(
+        r#"{"type":"title","v":1,"title":"Fix the parser","source":"auto","updatedAt":"2026-12-01T18:24:55.349Z","pad":"    "}"#,
+        "\n",
+        r#"{"type":"session","version":3,"id":"01a232d0-ff3b-708f-8c13-7aa244714942","timestamp":"2026-12-01T18:14:47.355Z","cwd":"/repo"}"#,
+        "\n",
+        r#"{"type":"model_change","id":"15ded7ae","parentId":null,"timestamp":"2026-12-01T18:14:47.392Z","runtime":{"version":"19.4.0"},"model":"anthropic/claude-opus-5-5","resolvedModelIsFallback":false}"#,
+        "\n",
+        r#"{"type":"thinking_level_change","id":"871798c3","parentId":"15ded7ae","timestamp":"2026-12-01T18:14:47.392Z","runtime":{"version":"19.4.0"},"thinkingLevel":"low","configured":null}"#,
+        "\n",
+        r#"{"type":"custom","customType":"session_activation","id":"affa3ab2","parentId":"871798c3","timestamp":"2026-12-01T18:14:47.396Z","runtime":{"version":"19.4.0"}}"#,
+        "\n",
+        r#"{"type":"credential_pin","id":"b41fd787","parentId":"affa3ab2","timestamp":"2026-12-01T18:24:54.510Z","runtime":{"version":"19.4.0"},"provider":"anthropic","hash":"075e"}"#,
+        "\n",
+    );
+
+    /// `OMP_SESSION` without its title line, as omp writes a session before
+    /// it has a title.
+    fn untitled_omp_session() -> &'static str {
+        &OMP_SESSION[OMP_SESSION.find('\n').unwrap() + 1..]
+    }
+
+    #[test]
+    fn detects_omp_by_its_title_line_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "s.jsonl", OMP_SESSION);
+        let info = inspect(&path, dir.path()).unwrap();
+        assert_eq!(info.kind, SourceKind::Omp);
+        assert_eq!(info.cwd, Path::new("/repo"));
+    }
+
+    #[test]
+    fn detects_an_untitled_omp_session_by_its_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        for (profile, kind) in [
+            (".omp/agent", SourceKind::Omp),
+            (".omp/profiles/work/agent", SourceKind::Omp),
+            (".pi/agent", SourceKind::Pi),
+        ] {
+            let sessions = home.join(profile).join("sessions/-repo-");
+            fs::create_dir_all(&sessions).unwrap();
+            let path = write(&sessions, "s.jsonl", untitled_omp_session());
+            let info = inspect(&path, home).unwrap();
+            assert_eq!((info.kind, info.cwd.as_path()), (kind, Path::new("/repo")));
+        }
+    }
+
+    #[test]
+    fn omp_profile_flag_takes_a_name_or_a_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let work = home.join(".omp/profiles/work/agent");
+        let custom = home.join("custom-omp");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&custom).unwrap();
+        let resolve = |flag: &str| resolve_omp_profile(Some(Path::new(flag)), None, None, home);
+        let named = OmpProfile {
+            dir: work.clone(),
+            name: Some("work".into()),
+        };
+
+        assert_eq!(resolve("work").unwrap(), named);
+        assert_eq!(resolve("~/.omp/profiles/work/agent").unwrap(), named);
+        assert_eq!(
+            resolve(custom.to_str().unwrap()).unwrap(),
+            OmpProfile {
+                dir: custom,
+                name: None
+            }
+        );
+        let err = resolve("missing").unwrap_err().to_string();
+        assert!(err.contains("no profile named missing"), "{err}");
+        assert!(resolve("~/missing").is_err());
+    }
+
+    #[test]
+    fn omp_profile_falls_back_to_session_location_then_settings_then_default() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let work = home.join(".omp/profiles/work/agent");
+        let settings = home.join("settings-omp");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        let resolve = |source: &str, settings: Option<&Path>| {
+            resolve_omp_profile(None, Some(Path::new(source)), settings, home).unwrap()
+        };
+
+        let in_work = work.join("sessions/-repo-/s.jsonl");
+        assert_eq!(
+            resolve(in_work.to_str().unwrap(), Some(&settings)),
+            OmpProfile {
+                dir: work.clone(),
+                name: Some("work".into())
+            }
+        );
+        assert_eq!(
+            resolve("/elsewhere/agent/sessions/-repo-/s.jsonl", None),
+            OmpProfile {
+                dir: "/elsewhere/agent".into(),
+                name: None
+            }
+        );
+        // A session outside any sessions folder, such as a copy.
+        assert_eq!(resolve("/tmp/s.jsonl", Some(&settings)).dir, settings);
+        let default = OmpProfile {
+            dir: home.join(".omp/agent"),
+            name: None,
+        };
+        assert_eq!(resolve("/tmp/s.jsonl", None), default);
+        let missing = home.join("missing");
+        assert_eq!(resolve("/tmp/s.jsonl", Some(&missing)), default);
+        // A settings folder that is a named profile runs as that profile.
+        assert_eq!(
+            settings_omp_profile(Some(&work), home).name.as_deref(),
+            Some("work")
+        );
     }
 
     #[test]

@@ -184,7 +184,8 @@ pub fn empty_session(
                 Some(model) => open::model_selection(model),
                 None => claude_convert::ModelSelection::default(),
             };
-            let file = claude_convert::empty(cwd, &model).write_into(session_dir)?;
+            let file = claude_convert::empty(cwd, &model, claude_convert::Agent::Pi)
+                .write_into(session_dir)?;
             Ok(Backend::Pi(PiSession {
                 agent_dir,
                 session_file: Some(file),

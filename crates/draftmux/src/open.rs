@@ -7,9 +7,10 @@
 //! A draft runs on the backend `--backend` names, else the one Draftmux's
 //! settings give the source's directory, pi unless set. On pi, its pi
 //! session is forked from a pi source or converted from a Claude Code
-//! transcript. On Claude Code, a Claude Code transcript is continued as a
-//! native Claude Code session, forked from a snapshot of it taken into the
-//! draft's session directory.
+//! transcript. On omp, its omp session is forked from an omp or pi source
+//! or converted from a Claude Code transcript. On Claude Code, a Claude
+//! Code transcript is continued as a native Claude Code session, forked
+//! from a snapshot of it taken into the draft's session directory.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -18,10 +19,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
-use claude_convert::ModelSelection;
+use claude_convert::{Agent, ModelSelection};
 use draftmux_claude_rpc::Snapshot;
+use draftmux_pi_profiles::OmpProfile;
 use draftmux_pi_rpc::{Flavor, ForkSpec, ModelOverride};
-use draftmux_settings::{DraftBackend, Settings};
+use draftmux_settings::{DraftBackend, Resolved, Settings};
 use draftmux_storage::{
     Backend, ClaudeFork, ClaudeSession, Draft, LinkedFile, NewDraft, OmpSession, PiSession, Source,
     SourceKind, Store, Target,
@@ -32,16 +34,18 @@ use crate::{ipc, resources, source};
 /// How long pi or omp gets to start and fork the source session.
 const FORK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Create a draft from a pi or Claude Code session, focus it in the app and
-/// print its ID.
+/// Create a draft from a pi, omp or Claude Code session, focus it in the
+/// app and print its ID.
 #[derive(clap::Args, Debug)]
 pub struct Args {
-    /// pi session file or Claude Code transcript to hand off from.
+    /// pi or omp session file or Claude Code transcript to hand off from.
     session_file: PathBuf,
     /// Agent the draft runs on. `claude` continues a Claude Code transcript
-    /// as a native Claude Code session; a pi session can only continue on
-    /// pi. Defaults to the backend Draftmux's settings give the session's
-    /// directory, else pi.
+    /// as a native Claude Code session; `omp` continues any source on
+    /// oh-my-pi; pi can't continue an omp session's history, only start
+    /// from its `--summary`. Defaults to the backend Draftmux's settings
+    /// give the session's directory, else pi; an omp session stays on omp
+    /// unless this flag picks pi.
     #[arg(long, value_enum)]
     backend: Option<BackendArg>,
     /// pi profile to pin the draft to (`PI_CODING_AGENT_DIR`). Defaults to the
@@ -50,6 +54,12 @@ pub struct Args {
     /// a draft on Claude Code.
     #[arg(long, value_name = "DIR")]
     pi_agent_dir: Option<PathBuf>,
+    /// omp profile for a draft on omp: a profile name
+    /// (~/.omp/profiles/<NAME>/agent) or a profile's agent folder. Defaults
+    /// to the profile an omp session is stored in, else the omp profile
+    /// Draftmux's settings give the session's directory, else ~/.omp/agent.
+    #[arg(long, value_name = "NAME|DIR")]
+    omp_profile: Option<PathBuf>,
     /// Platform the message is for. Defaults to the one Draftmux's settings
     /// give the session's directory, else github.
     #[arg(long, value_parser = target_parser())]
@@ -76,7 +86,26 @@ pub struct Args {
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendArg {
     Pi,
+    Omp,
     Claude,
+}
+
+impl BackendArg {
+    /// The agent a draft from a `kind` source runs on: `flag`, else the
+    /// settings' `backend`. pi can't continue an omp session's history, so
+    /// the settings' pi, which is also the default, leaves an omp source
+    /// on omp.
+    fn choose(flag: Option<Self>, backend: DraftBackend, kind: SourceKind) -> Self {
+        if let Some(flag) = flag {
+            return flag;
+        }
+        match (backend, kind) {
+            (DraftBackend::Omp, _)
+            | (DraftBackend::Pi | DraftBackend::SameAsSource, SourceKind::Omp) => Self::Omp,
+            (DraftBackend::SameAsSource, SourceKind::Claude) => Self::Claude,
+            (DraftBackend::Pi | DraftBackend::SameAsSource, _) => Self::Pi,
+        }
+    }
 }
 
 /// Parses `--target`, offering every target's name and accepting its
@@ -192,9 +221,8 @@ pub(crate) fn is_repository_markdown(file: &Path) -> bool {
 /// for the user, unless the app can run Claude Code. `settings` are resolved
 /// for the source session's directory and kept in the draft. Unless they set
 /// a drafting model, a pi or omp source continues on its own model, a
-/// Claude Code source converted to pi on the profile's default and one on
-/// Claude Code on its own model. An omp source continues on omp, in the
-/// profile it was written in.
+/// Claude Code source converted to pi or omp on the profile's default and
+/// one on Claude Code on its own model.
 fn create(
     args: &Args,
     store: &Store,
@@ -206,13 +234,10 @@ fn create(
     // the same way.
     let path = std::path::absolute(&args.session_file)
         .with_context(|| format!("resolving {}", args.session_file.display()))?;
-    let info = source::inspect(&path)?;
     let home = std::env::home_dir().context("no home directory")?;
+    let info = source::inspect(&path, &home)?;
     let resolved = settings.resolve(&info.cwd, &home);
-    let on_claude = match args.backend {
-        Some(backend) => backend == BackendArg::Claude,
-        None => resolved.backend.value == DraftBackend::SameAsSource,
-    } && info.kind == SourceKind::Claude;
+    let agent = BackendArg::choose(args.backend, resolved.backend.value, info.kind);
     if args.backend == Some(BackendArg::Claude) && info.kind != SourceKind::Claude {
         let agent = match info.kind {
             SourceKind::Omp => "omp",
@@ -222,6 +247,14 @@ fn create(
             "{} is a {agent} session, and Claude Code can only continue its own sessions; \
              leave out --backend claude to continue it on {agent}",
             path.display()
+        );
+    }
+    if args.omp_profile.is_some() && agent != BackendArg::Omp {
+        bail!("--omp-profile is for a draft on omp; add --backend omp");
+    }
+    if args.pi_agent_dir.is_some() && agent == BackendArg::Omp {
+        bail!(
+            "--pi-agent-dir is for a draft on pi; pass --omp-profile to choose the omp profile"
         );
     }
     let summary = match &args.summary_text {
@@ -254,7 +287,22 @@ fn create(
         }
         (None, _) => resolved.target.value,
     };
-    if on_claude {
+    let new = |backend, settings| NewDraft {
+        target,
+        title: String::new(),
+        source: Some(Source {
+            kind: info.kind,
+            path: path.clone(),
+        }),
+        cwd: info.cwd.clone(),
+        backend,
+        note: args.note.clone(),
+        summary: summary.clone(),
+        settings,
+        text: text.clone(),
+        file: file.clone(),
+    };
+    if agent == BackendArg::Claude {
         let mut settings = resolved.draft_settings();
         // Pi's; the Claude session keeps its own.
         settings.selection_model = None;
@@ -275,98 +323,27 @@ fn create(
                 .model()
                 .map(str::to_owned),
         };
-        let new = NewDraft {
-            target,
-            title: String::new(),
-            source: Some(Source {
-                kind: info.kind,
-                path: path.clone(),
-            }),
-            cwd: info.cwd,
-            backend: Backend::Claude(session.clone()),
-            note: args.note.clone(),
-            summary: summary.clone(),
-            settings,
-            text,
-            file,
-        };
+        let new = new(Backend::Claude(session.clone()), settings);
         if summary.is_some() {
             return create_fresh(store, new, &path, claude);
         }
         return create_claude(store, new, session, &path, claude);
     }
-    let model = resolved.model_override();
-    if info.kind == SourceKind::Omp {
-        if args.pi_agent_dir.is_some() {
-            bail!(
-                "{} is an omp session, which continues in the omp profile it was written in; \
-                 leave out --pi-agent-dir",
-                path.display()
-            );
-        }
-        if !info.cwd.is_dir() {
-            bail!(
-                "{} was started in {}, which no longer exists",
-                path.display(),
-                info.cwd.display()
-            );
-        }
-        let profile = omp_profile(&path, &home)?;
-        let new = NewDraft {
-            target,
-            title: String::new(),
-            source: Some(Source {
-                kind: info.kind,
-                path: path.clone(),
-            }),
-            cwd: info.cwd,
-            backend: Backend::omp(&profile.dir, profile.name.clone()),
-            note: args.note.clone(),
-            summary: summary.clone(),
-            settings: resolved.draft_settings(),
-            text,
-            file,
-        };
-        let session = |session_file| {
-            Backend::Omp(OmpSession {
-                agent_dir: profile.dir.clone(),
-                profile: profile.name.clone(),
-                session_file: Some(session_file),
-            })
-        };
-        // Without the history the session names no model and omp starts it
-        // on the profile's default.
-        if summary.is_some() {
-            return store.create_with_session(new, |draft| {
-                let file = draftmux_pi_rpc::omp::new_session(&draft.session_dir(), &draft.meta.cwd)
-                    .context("creating the omp session")?;
-                Ok(session(file))
-            });
-        }
-        let extension = resources::pi_extension()?;
-        let flavor = Flavor::Omp {
-            profile: profile.name.clone(),
-        };
-        return store.create_with_session(new, |draft| {
-            let spec = ForkSpec {
-                flavor: flavor.clone(),
-                source: path.clone(),
-                session_dir: draft.session_dir(),
-                extension,
-                cwd: draft.meta.cwd.clone(),
-                agent_dir: profile.dir.clone(),
-                draft_path: draft.draft_path(),
-                model,
-                timeout: FORK_TIMEOUT,
-            };
-            let forked = draftmux_pi_rpc::fork(pi(&flavor), &spec)
-                .map_err(|err| anyhow!("forking {}: {err}", path.display()))?;
-            if let Some(warning) = forked.warning {
-                eprintln!("draftmux: {warning}");
-            }
-            Ok(session(forked.session_file))
-        });
+    if agent == BackendArg::Omp {
+        ensure_cwd(&path, &info.cwd)?;
+        let profile = source::resolve_omp_profile(
+            args.omp_profile.as_deref(),
+            (info.kind == SourceKind::Omp).then_some(path.as_path()),
+            resolved.omp_profile.value.as_deref(),
+            &home,
+        )?;
+        let new = new(
+            Backend::omp(&profile.dir, profile.name.clone()),
+            resolved.omp_draft_settings(),
+        );
+        return create_omp(store, new, &profile, &path, &resolved, pi);
     }
+    let model = resolved.model_override();
     let pi_agent_dir = source::resolve_profile(
         args.pi_agent_dir.as_deref(),
         &path,
@@ -374,53 +351,28 @@ fn create(
         resolved.profile.value.as_deref(),
         &home,
     )?;
-    // A Claude Code transcript is converted to continue on pi.
-    let new = |path, cwd, pi_agent_dir: &Path| NewDraft {
-        target,
-        title: String::new(),
-        source: Some(Source {
-            kind: info.kind,
-            path,
-        }),
-        cwd,
-        backend: Backend::pi(pi_agent_dir),
-        note: args.note.clone(),
-        summary: summary.clone(),
-        settings: resolved.draft_settings(),
-        text: text.clone(),
-        file: file.clone(),
+    let new = new(Backend::pi(&pi_agent_dir), resolved.draft_settings());
+    let session = |session_file| {
+        Backend::Pi(PiSession {
+            agent_dir: pi_agent_dir.clone(),
+            session_file: Some(session_file),
+        })
     };
     if summary.is_some() {
-        if !info.cwd.is_dir() {
-            bail!(
-                "{} was started in {}, which no longer exists",
-                path.display(),
-                info.cwd.display()
-            );
-        }
+        ensure_cwd(&path, &info.cwd)?;
         // Without the history the session names no model unless the
         // settings set one, and pi uses the profile's default.
         let selection = model.map_or_else(ModelSelection::default, model_selection);
-        let session = claude_convert::empty(&info.cwd, &selection);
-        return store.create_with_session(new(path, info.cwd, &pi_agent_dir), |draft| {
-            let file = session.write_into(&draft.session_dir())?;
-            Ok(Backend::Pi(PiSession {
-                agent_dir: pi_agent_dir,
-                session_file: Some(file),
-            }))
+        let session_file = claude_convert::empty(&info.cwd, &selection, Agent::Pi);
+        return store.create_with_session(new, |draft| {
+            Ok(session(session_file.write_into(&draft.session_dir())?))
         });
     }
     match info.kind {
         SourceKind::Pi => {
-            if !info.cwd.is_dir() {
-                bail!(
-                    "{} was started in {}, which no longer exists",
-                    path.display(),
-                    info.cwd.display()
-                );
-            }
+            ensure_cwd(&path, &info.cwd)?;
             let extension = resources::pi_extension()?;
-            store.create_with_session(new(path.clone(), info.cwd, &pi_agent_dir), |draft| {
+            store.create_with_session(new, |draft| {
                 let spec = ForkSpec {
                     flavor: Flavor::Pi,
                     source: path.clone(),
@@ -437,54 +389,129 @@ fn create(
                 if let Some(warning) = forked.warning {
                     eprintln!("draftmux: {warning}");
                 }
-                Ok(Backend::Pi(PiSession {
-                    agent_dir: pi_agent_dir,
-                    session_file: Some(forked.session_file),
-                }))
+                Ok(session(forked.session_file))
             })
         }
         // Converted before the draft exists, so a transcript that can't be
         // converted creates nothing.
         SourceKind::Claude => {
-            let session = convert_claude(&path, &info.cwd, &pi_agent_dir, model)?;
-            store.create_with_session(new(path, info.cwd, &pi_agent_dir), |draft| {
-                let file = session.write_into(&draft.session_dir())?;
-                Ok(Backend::Pi(PiSession {
-                    agent_dir: pi_agent_dir,
-                    session_file: Some(file),
-                }))
+            let model = pi_conversion_model(model, &pi_agent_dir);
+            let converted = convert_claude(&path, &info.cwd, &model, Agent::Pi)?;
+            store.create_with_session(new, |draft| {
+                Ok(session(converted.write_into(&draft.session_dir())?))
             })
         }
-        SourceKind::Omp => unreachable!("an omp source continues on omp, above"),
+        SourceKind::Omp => bail!(
+            "{} is an omp session, which pi can't open; leave out --backend pi to continue it \
+             on omp, or start the draft on pi from a --summary",
+            path.display()
+        ),
     }
 }
 
-/// The omp profile that wrote `source`: the one among the user's whose
-/// `sessions` folder holds it, else the profile folder it is in
-/// (`<profile>/sessions/<cwd slug>/<file>`), run with
-/// `PI_CODING_AGENT_DIR`.
-fn omp_profile(source: &Path, home: &Path) -> Result<draftmux_pi_profiles::OmpProfile> {
-    if let Some(profile) = draftmux_pi_profiles::detect_omp(home)
-        .into_iter()
-        .find(|profile| source.starts_with(profile.dir.join("sessions")))
-    {
-        return Ok(profile);
+/// Creates the omp draft `new` in `profile`, its session started fresh for
+/// a summary, converted from a Claude Code `source` or forked by omp from a
+/// pi or omp one. `pi` builds the omp command.
+fn create_omp(
+    store: &Store,
+    new: NewDraft,
+    profile: &OmpProfile,
+    source: &Path,
+    resolved: &Resolved,
+    pi: &dyn Fn(&Flavor) -> Command,
+) -> Result<Draft> {
+    let model = resolved.omp_model_override();
+    let flavor = Flavor::Omp {
+        profile: profile.name.clone(),
+    };
+    let session = |session_file| {
+        Backend::Omp(OmpSession {
+            agent_dir: profile.dir.clone(),
+            profile: profile.name.clone(),
+            session_file: Some(session_file),
+        })
+    };
+    let fresh = match new.source.as_ref().map(|source| source.kind) {
+        // Without the history the session names no model unless the
+        // settings set one, and omp starts it on the profile's default.
+        _ if new.summary.is_some() => Some(claude_convert::empty(
+            &new.cwd,
+            &model.clone().map_or_else(ModelSelection::default, model_selection),
+            Agent::Omp,
+        )),
+        // Converted before the draft exists, so a transcript that can't be
+        // converted creates nothing.
+        Some(SourceKind::Claude) => {
+            let model = omp_conversion_model(model.clone(), pi(&flavor), profile, &new.cwd)?;
+            Some(convert_claude(source, &new.cwd, &model, Agent::Omp)?)
+        }
+        _ => None,
+    };
+    if let Some(fresh) = fresh {
+        return store.create_with_session(new, |draft| {
+            Ok(session(fresh.write_into(&draft.session_dir())?))
+        });
     }
-    let dir = source
-        .parent()
-        .and_then(Path::parent)
-        .filter(|sessions| sessions.file_name().is_some_and(|name| name == "sessions"))
-        .and_then(Path::parent)
-        .with_context(|| {
-            format!(
-                "{} isn't in an omp profile's sessions folder",
-                source.display()
-            )
-        })?;
-    Ok(draftmux_pi_profiles::OmpProfile {
-        dir: dir.to_path_buf(),
-        name: None,
+    let extension = resources::pi_extension()?;
+    store.create_with_session(new, |draft| {
+        let spec = ForkSpec {
+            flavor: flavor.clone(),
+            source: source.to_owned(),
+            session_dir: draft.session_dir(),
+            extension,
+            cwd: draft.meta.cwd.clone(),
+            agent_dir: profile.dir.clone(),
+            draft_path: draft.draft_path(),
+            model,
+            timeout: FORK_TIMEOUT,
+        };
+        let forked = draftmux_pi_rpc::fork(pi(&flavor), &spec)
+            .map_err(|err| anyhow!("forking {}: {err}", source.display()))?;
+        if let Some(warning) = forked.warning {
+            eprintln!("draftmux: {warning}");
+        }
+        Ok(session(forked.session_file))
     })
+}
+
+/// The model a Claude Code transcript converted for omp continues on:
+/// `model`, else the default model of the omp `profile` in `cwd`, read by
+/// running `omp`. omp can't resume the converted conversation without one.
+fn omp_conversion_model(
+    model: Option<ModelOverride>,
+    omp: Command,
+    profile: &OmpProfile,
+    cwd: &Path,
+) -> Result<ModelSelection> {
+    if let Some(model) = model {
+        return Ok(model_selection(model));
+    }
+    let defaults = draftmux_pi_profiles::Defaults::read_omp(omp, profile, cwd)
+        .context("reading the omp profile's default model")?;
+    if defaults.model.is_none() {
+        bail!(
+            "the omp profile in {} has no default model to continue the conversation on; \
+             set one in omp or a drafting model for omp in Draftmux's settings",
+            profile.dir.display()
+        );
+    }
+    Ok(ModelSelection {
+        model: defaults.model,
+        thinking_level: defaults.thinking_level,
+    })
+}
+
+/// Fails when `cwd`, the working directory `source` was started in, is
+/// gone.
+fn ensure_cwd(source: &Path, cwd: &Path) -> Result<()> {
+    if !cwd.is_dir() {
+        bail!(
+            "{} was started in {}, which no longer exists",
+            source.display(),
+            cwd.display()
+        );
+    }
+    Ok(())
 }
 
 /// Creates the Claude draft `new`, whose `session` forks a snapshot of
@@ -498,13 +525,7 @@ fn create_claude(
     source: &Path,
     claude: &dyn Fn() -> Result<(), String>,
 ) -> Result<Draft> {
-    if !new.cwd.is_dir() {
-        bail!(
-            "{} was started in {}, which no longer exists",
-            source.display(),
-            new.cwd.display()
-        );
-    }
+    ensure_cwd(source, &new.cwd)?;
     claude().map_err(|err| {
         anyhow!(
             "can't continue {} on Claude Code: {err}\n\
@@ -544,13 +565,7 @@ fn create_fresh(
     source: &Path,
     claude: &dyn Fn() -> Result<(), String>,
 ) -> Result<Draft> {
-    if !new.cwd.is_dir() {
-        bail!(
-            "{} was started in {}, which no longer exists",
-            source.display(),
-            new.cwd.display()
-        );
-    }
+    ensure_cwd(source, &new.cwd)?;
     claude().map_err(|err| {
         anyhow!(
             "can't start a Claude Code session for {}: {err}\n\
@@ -578,25 +593,29 @@ fn claude_config_dir(source: &Path, home: &Path, caller: Option<OsString>) -> Op
     (dir != home.join(".claude")).then_some(dir)
 }
 
-/// The session continues on `model`, else the profile's default model. A
-/// `settings.json` that doesn't parse is reported and skipped, as pi does,
-/// leaving the model to pi.
-fn convert_claude(
-    transcript: &Path,
-    cwd: &Path,
-    pi_agent_dir: &Path,
-    model: Option<ModelOverride>,
-) -> Result<claude_convert::Session> {
-    let model = match model {
+/// The model a Claude Code transcript converted for pi continues on:
+/// `model`, else the pi profile's default. A `settings.json` that doesn't
+/// parse is reported and skipped, as pi does, leaving the model to pi.
+fn pi_conversion_model(model: Option<ModelOverride>, pi_agent_dir: &Path) -> ModelSelection {
+    match model {
         Some(model) => model_selection(model),
         None => ModelSelection::profile_default(pi_agent_dir).unwrap_or_else(|err| {
             eprintln!("draftmux: ignoring the profile's default model: {err:#}");
             ModelSelection::default()
         }),
-    };
+    }
+}
+
+/// Converts `transcript` into a session for `agent` continuing on `model`.
+fn convert_claude(
+    transcript: &Path,
+    cwd: &Path,
+    model: &ModelSelection,
+    agent: Agent,
+) -> Result<claude_convert::Session> {
     let file = std::fs::File::open(transcript)
         .with_context(|| format!("opening {}", transcript.display()))?;
-    claude_convert::convert(std::io::BufReader::new(file), cwd, &model)
+    claude_convert::convert(std::io::BufReader::new(file), cwd, model, agent)
         .with_context(|| format!("converting {}", transcript.display()))
 }
 
@@ -1321,6 +1340,250 @@ cat > /dev/null
         assert_eq!(session.fork, None);
         assert_eq!(session.config_dir.as_deref(), Some(config.as_path()));
         assert_eq!(fs::read_dir(draft.session_dir()).unwrap().count(), 0);
+    }
+
+    /// An omp session in `<profile>/sessions/`, started in `cwd` on
+    /// anthropic/claude-opus-5-5, with the title line omp keeps first.
+    fn omp_session(profile: &Path, cwd: &Path) -> PathBuf {
+        let sessions = profile.join("sessions/-repo-");
+        fs::create_dir_all(&sessions).unwrap();
+        let session = sessions.join("s.jsonl");
+        let lines = [
+            json!({"type":"title","v":1,"title":"Fix the parser","source":"auto"}),
+            json!({"type":"session","version":3,"id":"x","timestamp":"t","cwd":cwd}),
+            json!({"type":"model_change","id":"a","parentId":null,"timestamp":"t",
+                   "model":"anthropic/claude-opus-5-5"}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(&session, text).unwrap();
+        session
+    }
+
+    fn lines(file: &Path) -> Vec<String> {
+        fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omp_source_is_forked_on_omp_in_the_profile_that_wrote_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("omp-agent");
+        let cwd = tmp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = omp_session(&profile, &cwd);
+        let session_arg = session.to_str().unwrap();
+        let store = Store::new(tmp.path().join("drafts"));
+        let args_file = tmp.path().join("args");
+
+        let draft = create(
+            &parse(&[session_arg]),
+            &store,
+            &fake_pi(&args_file),
+            &no_claude,
+            &Settings::default(),
+        )
+        .unwrap();
+
+        let meta = store.load(&draft.id).unwrap().meta;
+        assert_eq!(meta.source.as_ref().unwrap().kind, SourceKind::Omp);
+        assert_eq!(meta.cwd, cwd);
+        let omp = meta.omp().unwrap();
+        assert_eq!(omp.agent_dir, profile);
+        assert_eq!(omp.profile, None);
+        assert_eq!(
+            omp.session_file,
+            Some(draft.session_dir().join("fork.jsonl"))
+        );
+        let recorded = lines(&args_file);
+        assert!(
+            recorded.windows(2).any(|pair| pair == ["--fork", session_arg]),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded
+                .windows(2)
+                .any(|pair| pair == ["--model", "anthropic/claude-opus-5-5"]),
+            "{recorded:?}"
+        );
+
+        // pi can't open it, and a pi profile is no omp profile.
+        let profile_arg = profile.to_str().unwrap();
+        for (argv, expected) in [
+            ([session_arg, "--backend", "pi"], "pi can't open"),
+            ([session_arg, "--pi-agent-dir", profile_arg], "--omp-profile"),
+        ] {
+            let err = create(
+                &parse(&argv),
+                &store,
+                &no_pi,
+                &no_claude,
+                &Settings::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+        assert_eq!(store.scan().unwrap().drafts.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pi_source_continues_on_omp_in_the_named_profile_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = pi_session(&tmp.path().join("agent"), &cwd);
+        let omp_profile = tmp.path().join("omp-work");
+        fs::create_dir_all(&omp_profile).unwrap();
+        let store = Store::new(tmp.path().join("drafts"));
+        let args_file = tmp.path().join("args");
+
+        let draft = create(
+            &parse(&[
+                session.to_str().unwrap(),
+                "--backend",
+                "omp",
+                "--omp-profile",
+                omp_profile.to_str().unwrap(),
+            ]),
+            &store,
+            &fake_pi(&args_file),
+            &no_claude,
+            &Settings::default(),
+        )
+        .unwrap();
+
+        let meta = store.load(&draft.id).unwrap().meta;
+        assert_eq!(meta.source.as_ref().unwrap().kind, SourceKind::Pi);
+        assert_eq!(meta.omp().unwrap().agent_dir, omp_profile);
+        assert!(lines(&args_file).contains(&"--fork".to_owned()));
+
+        // The flag is only for a draft on omp.
+        let err = create(
+            &parse(&[
+                session.to_str().unwrap(),
+                "--omp-profile",
+                omp_profile.to_str().unwrap(),
+            ]),
+            &store,
+            &no_pi,
+            &no_claude,
+            &Settings::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--backend omp"), "{err}");
+    }
+
+    #[test]
+    fn a_summary_starts_a_fresh_omp_session_on_the_settings_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("omp-agent");
+        let cwd = tmp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let session = omp_session(&profile, &cwd);
+        let store = Store::new(tmp.path().join("drafts"));
+        let summary = || with_summary(parse(&["--summary", session.to_str().unwrap()]), "Odile.");
+
+        // Without a model in the settings omp starts on the profile's
+        // default: the session is only a header.
+        let draft = create(&summary(), &store, &no_pi, &no_claude, &Settings::default()).unwrap();
+        let file = draft.meta.omp().unwrap().session_file.clone().unwrap();
+        assert!(file.starts_with(draft.session_dir()));
+        let entries = session_entries(&file);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["cwd"], cwd.to_str().unwrap());
+
+        let mut settings = Settings::default();
+        settings.defaults.omp_drafting_model = Some(DraftingModel::Model(ModelOverride {
+            provider: "openai".into(),
+            model_id: "gpt-6".into(),
+            thinking: ThinkingLevel::Low,
+        }));
+        let draft = create(&summary(), &store, &no_pi, &no_claude, &settings).unwrap();
+        let entries = session_entries(&draft.meta.omp().unwrap().session_file.clone().unwrap());
+        assert_eq!(entries[1]["type"], "model_change");
+        assert_eq!(entries[1]["model"], "openai/gpt-6");
+        assert_eq!(entries[2]["thinkingLevel"], "low");
+
+        // pi starts from the summary too, though it can't open the session.
+        let mut args = summary();
+        args.backend = Some(BackendArg::Pi);
+        let draft = create(&args, &store, &no_pi, &no_claude, &Settings::default()).unwrap();
+        assert!(draft.meta.pi().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_source_on_omp_is_converted_to_continue_on_the_omp_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        fs::create_dir_all(&cwd).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        fs::write(&transcript, claude_transcript(&cwd)).unwrap();
+        let store = Store::new(tmp.path().join("drafts"));
+        let omp_with_default = |default: &'static str| {
+            move |_: &Flavor| {
+                let mut command = Command::new("sh");
+                let config = format!(r#"{{"modelRoles":{{"value":{{"default":"{default}"}}}}}}"#);
+                command.args(["-c", &format!("printf '%s' '{config}'"), "fake-omp"]);
+                command
+            }
+        };
+        let args = parse(&[transcript.to_str().unwrap(), "--backend", "omp"]);
+
+        let draft = create(
+            &args,
+            &store,
+            &omp_with_default("openai/gpt-6:low"),
+            &no_claude,
+            &Settings::default(),
+        )
+        .unwrap();
+        let meta = store.load(&draft.id).unwrap().meta;
+        assert_eq!(meta.source.as_ref().unwrap().kind, SourceKind::Claude);
+        let entries = session_entries(&meta.omp().unwrap().session_file.clone().unwrap());
+        assert!(entries.iter().any(|entry| entry["type"] == "message"));
+        let tail = &entries[entries.len() - 2..];
+        assert_eq!(tail[0]["model"], "openai/gpt-6");
+        assert_eq!(tail[1]["thinkingLevel"], "low");
+
+        // Without a model omp couldn't resume the conversation.
+        let err = create(
+            &args,
+            &store,
+            &omp_with_default(""),
+            &no_claude,
+            &Settings::default(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("no default model"), "{err:#}");
+        assert_eq!(store.scan().unwrap().drafts.len(), 1);
+    }
+
+    #[test]
+    fn backend_defaults_keep_an_omp_source_on_omp() {
+        use BackendArg::{Claude, Omp, Pi};
+        use DraftBackend as Set;
+        for (flag, setting, kind, agent) in [
+            (None, Set::Pi, SourceKind::Omp, Omp),
+            (None, Set::SameAsSource, SourceKind::Omp, Omp),
+            (None, Set::Pi, SourceKind::Claude, Pi),
+            (None, Set::SameAsSource, SourceKind::Claude, Claude),
+            (None, Set::SameAsSource, SourceKind::Pi, Pi),
+            (None, Set::Omp, SourceKind::Pi, Omp),
+            (None, Set::Omp, SourceKind::Claude, Omp),
+            (Some(Pi), Set::Omp, SourceKind::Omp, Pi),
+        ] {
+            assert_eq!(
+                BackendArg::choose(flag, setting, kind),
+                agent,
+                "{flag:?} {setting:?} {kind:?}"
+            );
+        }
     }
 
     #[test]

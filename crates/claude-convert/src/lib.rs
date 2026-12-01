@@ -1,5 +1,6 @@
 //! Converts a Claude Code transcript into a pi session file (format version
 //! 3), so a draft handed off from Claude Code continues with its context.
+//! omp reads the same format, so the session can be written for it too.
 //!
 //! The result is text only: user messages, one assistant message per Claude
 //! API response with thinking dropped, and tool calls and results as short
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
@@ -27,6 +28,17 @@ pub use draftmux_pi_profiles::ModelRef as Model;
 const API: &str = "anthropic-messages";
 /// Not a pi provider, so pi never restores the converted messages' model.
 const PROVIDER: &str = "claude-code";
+
+/// The agent a session is written for. omp reads pi's session format, but
+/// names a model change's model as `provider/id` where pi names `provider`
+/// and `modelId`. omp restores the model of a session's last model change
+/// in its own form, else the last assistant message's, and exits when it
+/// can't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agent {
+    Pi,
+    Omp,
+}
 
 /// The model and thinking level a converted session continues on. Either
 /// part may be unknown; pi then uses its own default for it.
@@ -74,18 +86,29 @@ impl Session {
 }
 
 /// Converts the transcript read from `reader`. `cwd` becomes the pi
-/// session's working directory and shortens paths in tool notes.
-pub fn convert(reader: impl BufRead, cwd: &Path, model: &ModelSelection) -> Result<Session> {
+/// session's working directory and shortens paths in tool notes. omp
+/// can't restore the converted messages' placeholder model, so a session
+/// for omp needs a model to continue on.
+pub fn convert(
+    reader: impl BufRead,
+    cwd: &Path,
+    model: &ModelSelection,
+    agent: Agent,
+) -> Result<Session> {
+    if agent == Agent::Omp && model.model.is_none() {
+        bail!("no model to continue on, and omp can't resume the conversation without one");
+    }
     let lines = transcript::parse(reader).context("reading the transcript")?;
     let conversation = transcript::conversation(&lines).map_err(anyhow::Error::msg)?;
     let messages = messages(&conversation, cwd);
-    Ok(emit(&messages, cwd, model))
+    Ok(emit(&messages, cwd, model, agent))
 }
 
 /// A session with no conversation, continuing on `model`, for a draft that
-/// wasn't handed off from Claude Code.
-pub fn empty(cwd: &Path, model: &ModelSelection) -> Session {
-    emit(&[], cwd, model)
+/// wasn't handed off from Claude Code. Without a model it is only a header,
+/// and the agent starts it on the profile's default.
+pub fn empty(cwd: &Path, model: &ModelSelection, agent: Agent) -> Session {
+    emit(&[], cwd, model, agent)
 }
 
 enum Turn<'a> {
@@ -183,7 +206,7 @@ fn messages<'a>(conversation: &[&'a Line], cwd: &Path) -> Vec<Turn<'a>> {
     turns
 }
 
-fn emit(turns: &[Turn], cwd: &Path, model: &ModelSelection) -> Session {
+fn emit(turns: &[Turn], cwd: &Path, model: &ModelSelection, agent: Agent) -> Session {
     let session_id = uuid::Uuid::now_v7().to_string();
     let now = Utc::now();
     let mut entries = vec![json!({
@@ -263,11 +286,11 @@ fn emit(turns: &[Turn], cwd: &Path, model: &ModelSelection) -> Session {
     }
 
     if let Some(Model { provider, id }) = &model.model {
-        push(
-            &mut entries,
-            now,
-            json!({ "type": "model_change", "provider": provider, "modelId": id }),
-        );
+        let change = match agent {
+            Agent::Pi => json!({ "type": "model_change", "provider": provider, "modelId": id }),
+            Agent::Omp => json!({ "type": "model_change", "model": format!("{provider}/{id}") }),
+        };
+        push(&mut entries, now, change);
     }
     if let Some(level) = &model.thinking_level {
         push(

@@ -6,6 +6,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use crate::OmpProfile;
 
 /// A model as pi names it: provider and model ID, compared exactly. IDs
 /// differ between profiles (`anthropic/…` and `openrouter/…` for one model).
@@ -50,8 +53,9 @@ pub fn availability(models: Option<&[ModelRef]>, model: &ModelRef) -> Availabili
 }
 
 /// How long `pi --list-models` may take. pi bounds its own availability
-/// check at 15 s; startup and extension loading come on top.
-const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+/// check at 15 s; startup and extension loading come on top. omp's listing
+/// and config commands get the same bound.
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long to wait for the output pipes to close once pi has exited.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
@@ -74,8 +78,36 @@ fn list_models_within(
 ) -> Result<Vec<ModelRef>> {
     command
         .arg("--list-models")
+        .env("PI_CODING_AGENT_DIR", agent_dir);
+    parse_list(&run(command, cwd, "pi --list-models", timeout)?)
+}
+
+/// The models omp lists for `profile`, from `omp models --json` run in
+/// `cwd`. `command` is the omp executable with the environment to run it
+/// in; the profile's variables are set on top.
+///
+/// Blocks for as long as omp takes, typically well under a second.
+pub fn list_omp_models(
+    mut command: Command,
+    profile: &OmpProfile,
+    cwd: &Path,
+) -> Result<Vec<ModelRef>> {
+    command.args(["models", "--json"]);
+    profile.set_env(&mut command);
+    parse_omp_models(&run(command, cwd, "omp models --json", LIST_TIMEOUT)?)
+}
+
+/// Runs `command` in `cwd` and returns what it printed, killing it and its
+/// children after `timeout`. A failed exit is an error with the last line
+/// it wrote to stderr. `what` names the command in errors.
+pub(crate) fn run(
+    mut command: Command,
+    cwd: &Path,
+    what: &str,
+    timeout: Duration,
+) -> Result<String> {
+    command
         .current_dir(cwd)
-        .env("PI_CODING_AGENT_DIR", agent_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -89,22 +121,23 @@ fn list_models_within(
     ] {
         command.env_remove(var);
     }
-    let (mut child, group) = draftmux_process::spawn(&mut command).context("starting pi")?;
+    let (mut child, group) =
+        draftmux_process::spawn(&mut command).with_context(|| format!("starting {what}"))?;
     let stdout = read_in_background(child.stdout.take().expect("stdout is piped"));
     let stderr = read_in_background(child.stderr.take().expect("stderr is piped"));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Some(status) = child.try_wait().context("waiting for pi")? {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for {what}"))?
+        {
             break status;
         }
         if Instant::now() >= deadline {
             group.kill();
             let _ = child.wait();
-            bail!(
-                "pi --list-models didn't finish within {} s",
-                timeout.as_secs()
-            );
+            bail!("{what} didn't finish within {} s", timeout.as_secs());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -116,9 +149,9 @@ fn list_models_within(
             .rev()
             .find(|line| !line.trim().is_empty())
             .unwrap_or("no error output");
-        bail!("pi --list-models failed ({status}): {}", reason.trim());
+        bail!("{what} failed ({status}): {}", reason.trim());
     }
-    parse_list(&stdout)
+    Ok(stdout)
 }
 
 fn read_in_background(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
@@ -154,6 +187,27 @@ fn parse_list(stdout: &str) -> Result<Vec<ModelRef>> {
             }
         })
         .collect()
+}
+
+/// Parses `omp models --json` output (omp 19.4.0): `{"models": [...]}`
+/// with a `provider` and `id` in every model.
+fn parse_omp_models(stdout: &str) -> Result<Vec<ModelRef>> {
+    #[derive(Deserialize)]
+    struct Listing {
+        models: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        provider: String,
+        id: String,
+    }
+    let listing: Listing =
+        serde_json::from_str(stdout).context("parsing the output of omp models --json")?;
+    Ok(listing
+        .models
+        .into_iter()
+        .map(|model| ModelRef::new(model.provider, model.id))
+        .collect())
 }
 
 #[cfg(test)]
@@ -266,5 +320,82 @@ printf 'provider  model\n%s  m1\n' "$(basename "$PI_CODING_AGENT_DIR")""#,
             0,
             "the background child survived"
         );
+    }
+
+    /// Captured from omp 19.4.0, trimmed to a few models.
+    const OMP_MODELS: &str = include_str!("../tests/fixtures/omp-models.json");
+
+    #[test]
+    fn parses_omp_models() {
+        assert_eq!(
+            parse_omp_models(OMP_MODELS).unwrap(),
+            [
+                ModelRef::new("anthropic", "claude-fable-5"),
+                ModelRef::new("anthropic", "claude-fable-5-1"),
+                ModelRef::new("openai-codex", "gpt-5.6-luna"),
+                ModelRef::new("openai-codex", "gpt-5.6-sol"),
+                ModelRef::new("ollama-cloud", "beam"),
+                ModelRef::new("ollama-cloud", "clef:27b"),
+            ]
+        );
+        assert!(parse_omp_models("{\"models\":[]}").unwrap().is_empty());
+        assert!(parse_omp_models("").is_err());
+        assert!(parse_omp_models("{\"models\":[{\"provider\":\"x\"}]}").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_omp_for_a_named_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            r#"[ "$1 $2" = "models --json" ] || exit 3
+[ -z "$DRAFTMUX_MODE" ] || exit 4
+[ "$PWD" = "{cwd}" ] || exit 5
+[ "$OMP_PROFILE" = work ] || exit 6
+[ -z "${{PI_PROFILE+set}}${{PI_CODING_AGENT_DIR+set}}" ] || exit 7
+printf '{{"models":[{{"provider":"p","id":"%s"}}]}}' "$OMP_PROFILE""#,
+            cwd = dir.path().canonicalize().unwrap().display()
+        );
+        let mut command = fake_pi(&script);
+        command
+            .env("PI_PROFILE", "other")
+            .env("PI_CODING_AGENT_DIR", "/elsewhere");
+        let profile = OmpProfile {
+            dir: "/home/.omp/profiles/work/agent".into(),
+            name: Some("work".into()),
+        };
+        let models = list_omp_models(command, &profile, dir.path()).unwrap();
+        assert_eq!(models, [ModelRef::new("p", "work")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runs_omp_for_the_default_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = r#"[ -z "${OMP_PROFILE+set}${PI_PROFILE+set}" ] || exit 6
+printf '{"models":[{"provider":"p","id":"%s"}]}' "$PI_CODING_AGENT_DIR""#;
+        let mut command = fake_pi(script);
+        command.env("OMP_PROFILE", "work").env("PI_PROFILE", "work");
+        let profile = OmpProfile {
+            dir: "/home/.omp/agent".into(),
+            name: None,
+        };
+        let models = list_omp_models(command, &profile, dir.path()).unwrap();
+        assert_eq!(models, [ModelRef::new("p", "/home/.omp/agent")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omp_failure_reports_the_last_stderr_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = OmpProfile {
+            dir: dir.path().into(),
+            name: None,
+        };
+        let command = fake_pi("echo 'Error: no auth' >&2; exit 1");
+        let err = list_omp_models(command, &profile, dir.path()).unwrap_err();
+        let err = err.to_string();
+        assert!(err.starts_with("omp models --json failed"), "{err}");
+        assert!(err.ends_with("Error: no auth"), "{err}");
     }
 }

@@ -1,0 +1,34 @@
+{
+  "auth.broker.url": {
+    "type": "string",
+    "description": ""
+  },
+  "modelRoles": {
+    "value": {
+      "smol": "openai-codex/gpt-6.1-sol:xhigh",
+      "vision": "anthropic/claude-opus-5-5:high",
+      "plan": "openai-codex/gpt-6-astra",
+      "advisor": "anthropic/claude-fable-5",
+      "fable-5": "anthropic/claude-fable-5-2:medium",
+      "astra-6": "openai-codex/gpt-6-astra:medium",
+      "deepseek": "ollama-cloud/deepseek-v4.1-flash:high",
+      "kimi": "ollama-cloud/kimi-k3.1-pro:high",
+      "glm": "ollama-cloud/glm-5.3:high",
+      "opus-5": "anthropic/claude-opus-5-5:high",
+      "sol-6": "openai-codex/gpt-6.1-sol:high",
+      "default": "anthropic/claude-opus-5-5:low"
+    },
+    "type": "record",
+    "description": ""
+  },
+  "defaultThinkingLevel": {
+    "value": "auto",
+    "type": "enum",
+    "description": "Reasoning depth for thinking-capable models"
+  },
+  "theme.dark": {
+    "value": "titanium",
+    "type": "string",
+    "description": "Theme used when the terminal has a dark background"
+  }
+}

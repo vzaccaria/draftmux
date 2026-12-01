@@ -1,5 +1,6 @@
 /**
- * Draftmux extension, shipped inside Draftmux.app and loaded with `-e`.
+ * Draftmux extension, shipped inside Draftmux.app and loaded with `-e` by pi
+ * and by omp, which runs pi extensions.
  *
  * Configured per process through DRAFTMUX_* environment variables, and per
  * run through the draft's meta.json; see README.md for the contract with the
@@ -74,6 +75,24 @@ function resolveToolPath(path: string, cwd: string): string {
 	return resolve(cwd, p);
 }
 
+/**
+ * The files a tool call names: its `path`, plus the `paths` omp gives an edit
+ * of several files and `ast_edit`. Undefined if it names none, or one that
+ * isn't a string.
+ */
+function toolPaths(input: Record<string, unknown>): string[] | undefined {
+	const paths: unknown[] = Array.isArray(input.paths) ? [...input.paths] : [];
+	if (input.path !== undefined) paths.unshift(input.path);
+	if (paths.length === 0 || !paths.every((path) => typeof path === "string")) return undefined;
+	return paths as string[];
+}
+
+/** The tools that change files, so are limited to the draft; `ast_edit` is omp's. */
+const EDIT_TOOLS = new Set(["edit", "write", "ast_edit"]);
+
+/** omp's read selector for a whole file without line anchors or folding. */
+const RAW_READ_SELECTOR = ":raw";
+
 /** Real path with symlinks and APFS case resolved; for a missing file, its parent's. */
 function canonicalPath(path: string): string {
 	try {
@@ -120,10 +139,15 @@ type Block = { type?: unknown; text?: unknown; cache_control?: unknown };
 /** Blocks the Anthropic API refuses a cache breakpoint on. */
 const UNCACHEABLE_BLOCKS = new Set(["thinking", "redacted_thinking"]);
 
+/** A `<system-reminder>` element at the start of a text, which omp puts before a prompt. */
+const LEADING_REMINDER = /^<system-reminder>[\s\S]*?<\/system-reminder>/;
+
 /**
- * In an Anthropic messages payload, moves pi's conversation cache breakpoint
- * from the payload's last block to the last block before the user block
- * holding `prompt`: the end of the conversation the prompt continues.
+ * In an Anthropic messages payload, moves the agent's conversation cache
+ * breakpoint from the payload's last block to the last block before the user
+ * block holding `prompt`: the end of the conversation the prompt continues.
+ * The block may start with a `<system-reminder>` element before the prompt,
+ * as omp's do.
  *
  * A selection request's prompt is unique to it, and other extensions may add
  * messages after it, so a breakpoint on the last block caches nothing a later
@@ -135,7 +159,8 @@ const UNCACHEABLE_BLOCKS = new Set(["thinking", "redacted_thinking"]);
  */
 export function moveCacheBreakpoint(payload: unknown, prompt: string): boolean {
 	const messages = (payload as { messages?: unknown } | undefined)?.messages;
-	if (!Array.isArray(messages) || prompt.trim() === "") return false;
+	const wanted = prompt.trim();
+	if (!Array.isArray(messages) || wanted === "") return false;
 	const blocks = (message: { content?: unknown }): Block[] => {
 		// Text content can only carry a breakpoint as a block, which the API
 		// reads the same as the string.
@@ -147,9 +172,11 @@ export function moveCacheBreakpoint(payload: unknown, prompt: string): boolean {
 	);
 	const last = all.at(-1)?.block;
 	if (!last?.cache_control) return false;
-	const at = all.findLastIndex(
-		({ block, user }) => user && block.type === "text" && typeof block.text === "string" && block.text.trim() === prompt.trim(),
-	);
+	const at = all.findLastIndex(({ block, user }) => {
+		if (!user || block.type !== "text" || typeof block.text !== "string") return false;
+		const text = block.text.trim();
+		return text === wanted || text.replace(LEADING_REMINDER, "").trim() === wanted;
+	});
 	const boundary = all
 		.slice(0, Math.max(at, 0))
 		.findLast(({ block }) => typeof block.type === "string" && !UNCACHEABLE_BLOCKS.has(block.type))?.block;
@@ -163,6 +190,18 @@ function messageText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content.map((part) => (part?.type === "text" ? part.text : "")).join("");
+}
+
+type SessionView = { messages: Array<{ role?: string; customType?: string; content?: unknown }> };
+
+/** The messages the model sees: pi's session projection, or omp's session context, as omp has no projection. */
+function sessionMessages(sessionManager: unknown): SessionView["messages"] {
+	// pi's types declare only buildSessionProjection; omp has only buildSessionContext.
+	const manager = sessionManager as {
+		buildSessionProjection?: () => SessionView;
+		buildSessionContext: () => SessionView;
+	};
+	return (manager.buildSessionProjection?.() ?? manager.buildSessionContext()).messages;
 }
 
 export default function draftmux(pi: ExtensionAPI) {
@@ -180,7 +219,12 @@ export default function draftmux(pi: ExtensionAPI) {
 		}));
 		let prompt = "";
 		pi.on("before_agent_start", (event) => {
-			prompt = event.messageType === "user" ? event.prompt : "";
+			// omp sends no messageType; its reason is "prompt" for a run a prompt starts.
+			const fromUser =
+				event.messageType === undefined
+					? "reason" in event && event.reason === "prompt"
+					: event.messageType === "user";
+			prompt = fromUser ? event.prompt : "";
 		});
 		pi.on("before_provider_request", (event) => {
 			moveCacheBreakpoint(event.payload, prompt);
@@ -191,18 +235,21 @@ export default function draftmux(pi: ExtensionAPI) {
 	const isDraft = (resolved: string) => canonicalPath(resolved) === canonicalPath(config.draftPath);
 
 	pi.on("tool_call", (event, ctx) => {
-		if (event.toolName !== "edit" && event.toolName !== "write") return undefined;
-		const requested = event.input.path;
-		if (typeof requested !== "string") {
+		if (!EDIT_TOOLS.has(event.toolName)) return undefined;
+		const requested = toolPaths(event.input);
+		if (requested === undefined) {
 			return { block: true, reason: `Draftmux: ${event.toolName} needs a path to ${config.draftPath}.` };
 		}
-		const resolved = resolveToolPath(requested, ctx.cwd);
-		if (isDraft(resolved)) return undefined;
-		const shown = resolved === requested ? `"${requested}"` : `"${requested}" (${resolved})`;
-		return {
-			block: true,
-			reason: `Draftmux: ${event.toolName} is limited to the draft file ${config.draftPath}; ${shown} is outside it. Use read or bash to inspect other files.`,
-		};
+		for (const path of requested) {
+			const resolved = resolveToolPath(path, ctx.cwd);
+			if (isDraft(resolved)) continue;
+			const shown = resolved === path ? `"${path}"` : `"${path}" (${resolved})`;
+			return {
+				block: true,
+				reason: `Draftmux: ${event.toolName} is limited to the draft file ${config.draftPath}; ${shown} is outside it. Use read or bash to inspect other files.`,
+			};
+		}
+		return undefined;
 	});
 
 	// The app changes the target without restarting pi, so it is read before
@@ -211,9 +258,9 @@ export default function draftmux(pi: ExtensionAPI) {
 	pi.on("before_agent_start", (_event, ctx) => {
 		target = readTarget(config.draftPath) ?? target;
 		const content = contextMessage(config, target);
-		const previous = ctx.sessionManager
-			.buildSessionProjection()
-			.messages.findLast((m) => m.role === "custom" && m.customType === CONTEXT_MESSAGE_TYPE);
+		const previous = sessionMessages(ctx.sessionManager).findLast(
+			(m) => m.role === "custom" && m.customType === CONTEXT_MESSAGE_TYPE,
+		);
 		if (previous && messageText(previous.content) === content) return undefined;
 		return { message: { customType: CONTEXT_MESSAGE_TYPE, content, display: false } };
 	});
@@ -223,9 +270,9 @@ export default function draftmux(pi: ExtensionAPI) {
 	// conversation the model sees lacks it, such as after compaction.
 	pi.on("before_agent_start", (_event, ctx) => {
 		if (!config.summary) return undefined;
-		const sent = ctx.sessionManager
-			.buildSessionProjection()
-			.messages.some((m) => m.role === "custom" && m.customType === SUMMARY_MESSAGE_TYPE);
+		const sent = sessionMessages(ctx.sessionManager).some(
+			(m) => m.role === "custom" && m.customType === SUMMARY_MESSAGE_TYPE,
+		);
 		if (sent) return undefined;
 		return { message: { customType: SUMMARY_MESSAGE_TYPE, content: config.summary, display: false } };
 	});
@@ -245,8 +292,13 @@ export default function draftmux(pi: ExtensionAPI) {
 
 	pi.on("tool_result", (event, ctx) => {
 		if (event.toolName !== "read" && event.toolName !== "edit" && event.toolName !== "write") return;
-		const path = event.input.path;
-		if (typeof path !== "string" || !isDraft(resolveToolPath(path, ctx.cwd))) return;
+		const paths = toolPaths(event.input);
+		if (paths === undefined) return;
+		// omp's `:raw` selector reads the whole file; any other selector reads part of it.
+		const whole = paths.map((path) =>
+			event.toolName === "read" && path.endsWith(RAW_READ_SELECTOR) ? path.slice(0, -RAW_READ_SELECTOR.length) : path,
+		);
+		if (!whole.every((path) => isDraft(resolveToolPath(path, ctx.cwd)))) return;
 		const partial =
 			event.toolName === "read" &&
 			(event.input.offset !== undefined ||

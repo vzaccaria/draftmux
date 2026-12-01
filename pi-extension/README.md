@@ -1,10 +1,11 @@
 # Draftmux pi extension
 
-`draftmux.ts` is the pi extension Draftmux passes with `-e` to every pi process
-it starts. Nothing is installed in the user's pi. It:
+`draftmux.ts` is the pi extension Draftmux passes with `-e` to every pi or omp
+process it starts; omp runs pi extensions. Nothing is installed in the user's
+pi or omp. It:
 
-- limits `edit` and `write` to the draft file, leaving `read`, `bash` and other
-  tools available,
+- limits `edit` and `write` (and omp's `ast_edit`) to the draft file, leaving
+  `read`, `bash` and other tools available,
 - tells the agent the draft path, target platform and drafting instructions
   through a message, never through the system prompt,
 - gives a draft started from a summary that summary through a message,
@@ -74,11 +75,13 @@ to the draft's session.
 
 ### Draft writes
 
-In draft mode an `edit` or `write` either targets the draft or is blocked, so
-every `tool_execution_end` with `toolName` `edit` or `write` and
+In draft mode an `edit`, `write` or omp `ast_edit` either targets the draft or
+is blocked, so every `tool_execution_end` with one of those `toolName`s and
 `isError: false` changed `draft.md`. Reload on that event. Don't compare `tool_execution_start`'s
 `args.path` to the draft path: it is the path as the model wrote it (relative,
-`~/…`, a symlink or different letter case are all allowed).
+`~/…`, a symlink or different letter case are all allowed). omp's edit can name
+several files in `paths`, and `ast_edit` names its files only there; every one
+must be the draft.
 
 A blocked call ends with `isError: true` and this text, which the model also
 sees:
@@ -112,8 +115,9 @@ send the summary again.
 ### Draft message
 
 In draft mode the extension tracks the text of `draft.md` the agent last saw in
-full: after its own `read` (without `offset` or `limit`, not truncated), `edit`
-or `write` of the draft, or a draft message. Before a run, when the file
+full: after its own `read` (without `offset` or `limit`, not truncated, and
+under omp without a selector other than `:raw`), `edit` or `write` of the
+draft, or a draft message. Before a run, when the file
 differs from that text, it adds a custom message with
 `customType: "draftmux-draft"` and `display: false` holding the file's text,
 after the context message. The agent edits from what it last saw instead of
@@ -132,11 +136,13 @@ Every tool call is blocked with `Draftmux: tools are disabled for this request.
 Reply with text only.` The model gets that as the tool result and answers in
 text.
 
-On Anthropic models, pi marks the cache breakpoint for the conversation on the
-request's last block. In a selection call that is the prompt, or a message
+On Anthropic models, pi and omp mark the cache breakpoint for the conversation
+on the request's last block. In a selection call that is the prompt, or a message
 another extension added after it, which no later call repeats. The extension
 moves that breakpoint to the last block before the prompt: the end of the
-conversation. Selection calls on the same conversation then read one cache
+conversation. omp starts the prompt's block with a `<system-reminder>`; the
+extension finds the prompt after it. Selection calls on the same conversation
+then read one cache
 entry, and each read keeps it alive. The app runs selection calls with
 `PI_CACHE_RETENTION=long` unless it is set already, so the entry lasts an
 hour rather than five minutes. The chat's next turn reads it too. Requests to other APIs, or where the prompt can't be found, are

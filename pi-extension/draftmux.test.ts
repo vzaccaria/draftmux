@@ -92,6 +92,25 @@ describe("draft mode tool guard", () => {
 		assert.equal(call("edit", { edits: [] })?.block, true);
 	});
 
+	test("checks every file an omp edit or ast_edit names", () => {
+		const other = join(dir, "repo", "notes.md");
+		assert.equal(call("edit", { input: "…", paths: [draftPath, draftPath] }), undefined);
+		assert.equal(call("edit", { input: "…", path: draftPath, paths: [draftPath] }), undefined);
+		assert.equal(call("ast_edit", { ops: [], paths: [relative(join(dir, "repo"), draftPath)] }), undefined);
+		for (const [toolName, paths] of [
+			["edit", [draftPath, other]],
+			["ast_edit", [other, draftPath]],
+			["ast_edit", ["**/*.md"]],
+		] as const) {
+			const result = call(toolName, { ops: [], paths });
+			assert.equal(result?.block, true, `${toolName} ${paths}`);
+			assert.match(result.reason, new RegExp(`^Draftmux: ${toolName} is limited to the draft file`));
+			assert.ok(result.reason.includes(paths.find((path) => path !== draftPath)!));
+		}
+		assert.match(call("ast_edit", { ops: [] })?.reason, /needs a path/);
+		assert.match(call("ast_edit", { ops: [], paths: [draftPath, 1] })?.reason, /needs a path/);
+	});
+
 	test("leaves other tools alone", () => {
 		assert.equal(call("read", { path: "/etc/hosts" }), undefined);
 		assert.equal(call("bash", { command: "echo hi > /tmp/x" }), undefined);
@@ -110,14 +129,19 @@ describe("selection mode", () => {
 	});
 });
 
-/** Every before_agent_start result for a run, given the session's messages so far. */
-const startRun = (messages: object[] = []): any[] =>
+/** Every before_agent_start result for a run, given the session's messages so far, as pi or omp would start it. */
+const startRun = (messages: object[] = [], agent: "pi" | "omp" = "pi"): any[] =>
 	(handlers.get("before_agent_start") ?? [])
 		.map((handler) =>
-			handler(
-				{ type: "before_agent_start", messageType: "user", prompt: "hi" },
-				ctx({ sessionManager: { buildSessionProjection: () => ({ messages }) } }),
-			),
+			agent === "pi"
+				? handler(
+						{ type: "before_agent_start", messageType: "user", prompt: "hi" },
+						ctx({ sessionManager: { buildSessionProjection: () => ({ messages }) } }),
+					)
+				: handler(
+						{ type: "before_agent_start", reason: "prompt", prompt: "hi", systemPrompt: ["system"] },
+						ctx({ sessionManager: { buildSessionContext: () => ({ messages }) } }),
+					),
 		)
 		.filter((result) => result !== undefined);
 
@@ -155,6 +179,20 @@ describe("selection cache breakpoint", () => {
 		assert.equal(moveCacheBreakpoint({ messages: [{ role: "user", content: "a" }, { role: "user", content: [text(prompt, true)] }] }, prompt), true);
 	});
 
+	test("finds the prompt after a leading system reminder, as omp sends it", () => {
+		const reminder = "<system-reminder>\nToday: 2026-12-01.\n</system-reminder>\n";
+		const payload = {
+			messages: [
+				{ role: "assistant", content: [text("answer")] },
+				{ role: "user", content: [text(`${reminder}${prompt}`, true)] },
+			],
+		};
+		assert.equal(moveCacheBreakpoint(payload, prompt), true);
+		assert.deepEqual(payload.messages[0].content[0], text("answer", true));
+		const other = { messages: [{ role: "user", content: [text("a")] }, { role: "user", content: [text(`${reminder}other`, true)] }] };
+		assert.equal(moveCacheBreakpoint(other, prompt), false);
+	});
+
 	test("leaves the payload alone when the prompt or the breakpoint isn't there", () => {
 		const cases = [
 			{ messages: [{ role: "user", content: [text("a")] }, { role: "user", content: [text(prompt)] }] },
@@ -185,6 +223,24 @@ describe("selection cache breakpoint", () => {
 		assert.deepEqual(payload.messages[0].content[0], text("answer", true));
 		assert.equal(load({ DRAFTMUX_DRAFT_PATH: "/tmp/draft.md" }).get("before_provider_request"), undefined);
 	});
+
+	test("selection mode takes omp's prompt by its reason, as omp sends no message type", () => {
+		const selection = load({ DRAFTMUX_MODE: "selection" });
+		const run = (event: object) => {
+			const payload = {
+				messages: [
+					{ role: "assistant", content: [text("answer")] },
+					{ role: "user", content: [text(`<system-reminder>\nToday.\n</system-reminder>\n${prompt}`, true)] },
+				],
+			};
+			for (const handler of selection.get("before_agent_start") ?? []) handler(event, ctx());
+			for (const handler of selection.get("before_provider_request") ?? []) handler({ payload }, ctx());
+			return "cache_control" in payload.messages[0].content[0];
+		};
+		assert.equal(run({ reason: "prompt", prompt, systemPrompt: [] }), true);
+		assert.equal(run({ reason: "revive", prompt, systemPrompt: [] }), false);
+		assert.equal(run({ messageType: "custom", reason: "prompt", prompt }), false);
+	});
 });
 
 describe("summary message", () => {
@@ -206,6 +262,14 @@ describe("summary message", () => {
 		setTarget("slack");
 		assert.deepEqual(summaries([sent]), []);
 		assert.equal(summaries([{ role: "user", content: "x" }]).length, 1);
+	});
+
+	test("reads omp's session context, as omp has no projection", () => {
+		handlers = load({ DRAFTMUX_DRAFT_PATH: draftPath, DRAFTMUX_SUMMARY: "The reviewer is Odile." });
+		const omp = (messages: object[]) =>
+			startRun(messages, "omp").filter((result) => result.message?.customType === SUMMARY_MESSAGE_TYPE);
+		assert.equal(omp([]).length, 1);
+		assert.deepEqual(omp([{ role: "custom", customType: SUMMARY_MESSAGE_TYPE, content: "The reviewer is Odile." }]), []);
 	});
 });
 
@@ -231,6 +295,12 @@ describe("context message", () => {
 		assert.equal(start([github, { role: "user", content: "x" }]), undefined);
 		assert.equal(start([{ ...github, content: [{ type: "text", text: github.content }] }]), undefined);
 		assert.ok(start([{ ...github, content: "old instructions" }]).message);
+	});
+
+	test("is sent once until its content changes under omp too", () => {
+		const content = startRun([], "omp").find((result) => result.message?.customType === CONTEXT_MESSAGE_TYPE).message.content;
+		const runs = startRun([sent(content)], "omp");
+		assert.equal(runs.find((result) => result.message?.customType === CONTEXT_MESSAGE_TYPE), undefined);
 	});
 
 	test("follows the target in meta.json from run to run", () => {
@@ -307,6 +377,20 @@ describe("draft message", () => {
 		}
 	});
 
+	test("counts omp's raw read and multi-path edit of the draft as seen", () => {
+		const seen = [
+			["read", { path: `${draftPath}:raw` }],
+			["read", { path: `${relative(join(dir, "repo"), draftPath)}:raw` }],
+			["edit", { input: "…", paths: [draftPath, draftPath] }],
+		] as const;
+		for (const [toolName, input] of seen) {
+			emit("session_start", {}, ctx({ mode: "print" }));
+			writeFileSync(draftPath, `after ${JSON.stringify(input)}\n`);
+			toolResult(toolName, input);
+			assert.equal(draftSent(), undefined, `${toolName} ${JSON.stringify(input)}`);
+		}
+	});
+
 	test("ignores partial reads and other files", () => {
 		const unseen = [
 			["read", { path: draftPath, offset: 2 }],
@@ -315,6 +399,11 @@ describe("draft message", () => {
 			["read", { path: draftPath }, { isError: true }],
 			["write", { path: join(dir, "repo", "notes.md") }],
 			["bash", { command: `cat ${draftPath}` }],
+			["read", { path: `${draftPath}:raw:1-2` }],
+			["read", { path: `${draftPath}:1-2:raw` }],
+			["read", { path: `${draftPath}:1` }],
+			["edit", { input: "…", paths: [draftPath, join(dir, "repo", "notes.md")] }],
+			["write", { path: `${draftPath}:raw` }],
 		] as const;
 		for (const [toolName, input, extra] of unseen) {
 			emit("session_start", {}, ctx({ mode: "print" }));

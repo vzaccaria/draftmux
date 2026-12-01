@@ -62,11 +62,7 @@ pub fn create(store: &Store, settings: &Settings, home: &Path) -> Result<Draft> 
         file: None,
     };
     let draft = store.create_with_session(new, |draft| {
-        let file = claude_convert::empty(home, &model).write_into(&draft.session_dir())?;
-        Ok(Backend::Pi(PiSession {
-            agent_dir: pi_agent_dir,
-            session_file: Some(file),
-        }))
+        edit::empty_session(kind, home, &draft.session_dir(), &resolved, home, None)
     })?;
     // The draft itself keeps the store from counting as unused.
     if let Err(err) = store.mark_sample_created() {

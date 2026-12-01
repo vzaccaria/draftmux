@@ -30,3 +30,12 @@ explicitly asked:
   `crates/draftmux/src/skill.md`, printed by `draftmux skill`.
   `skills/draftmux/SKILL.md` is only the stub that loads them; the binary
   embeds it for `draftmux skill install`.
+
+# Project management (fork-local)
+
+- Work is tracked in `bd` (beads, prefix `dmx`); run `bd prime` for usage.
+  No markdown TODO lists.
+- PM state lives in `pm/` (`readme.md`, `state.md`), managed by the `pm`
+  skill. Commit locally; publish (`bd dolt push`, `git push`) only via
+  `pm sync` or when asked.
+- Target platform is macOS only; ignore Linux/Windows scripts and recipes.

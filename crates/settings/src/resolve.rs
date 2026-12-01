@@ -38,6 +38,11 @@ pub struct Resolved {
     pub selection_model: Sourced<SelectionModel>,
     pub claude_drafting_model: Sourced<ClaudeDraftingModel>,
     pub claude_selection_model: Sourced<ClaudeSelectionModel>,
+    /// `None` leaves the profile to omp's default, `~/.omp/agent`.
+    /// Expanded.
+    pub omp_profile: Sourced<Option<PathBuf>>,
+    pub omp_drafting_model: Sourced<DraftingModel>,
+    pub omp_selection_model: Sourced<SelectionModel>,
     pub backend: Sourced<DraftBackend>,
     pub handoff: Sourced<Handoff>,
     pub target: Sourced<Target>,
@@ -90,13 +95,12 @@ impl Settings {
                     source: Source::Builtin,
                 })
         }
-        let profile = pick(&scopes, |s| s.profile.as_ref(), PathBuf::new());
+        let expand = |profile: Sourced<PathBuf>| Sourced {
+            value: (profile.source != Source::Builtin).then(|| expand_home(&profile.value, home)),
+            source: profile.source,
+        };
         Resolved {
-            profile: Sourced {
-                value: (profile.source != Source::Builtin)
-                    .then(|| expand_home(&profile.value, home)),
-                source: profile.source,
-            },
+            profile: expand(pick(&scopes, |s| s.profile.as_ref(), PathBuf::new())),
             drafting_model: pick(
                 &scopes,
                 |s| s.drafting_model.as_ref(),
@@ -116,6 +120,17 @@ impl Settings {
                 &scopes,
                 |s| s.claude_selection_model.as_ref(),
                 ClaudeSelectionModel::Drafting,
+            ),
+            omp_profile: expand(pick(&scopes, |s| s.omp_profile.as_ref(), PathBuf::new())),
+            omp_drafting_model: pick(
+                &scopes,
+                |s| s.omp_drafting_model.as_ref(),
+                DraftingModel::Session,
+            ),
+            omp_selection_model: pick(
+                &scopes,
+                |s| s.omp_selection_model.as_ref(),
+                SelectionModel::Drafting,
             ),
             backend: pick(&scopes, |s| s.backend.as_ref(), DraftBackend::SameAsSource),
             handoff: pick(&scopes, |s| s.handoff.as_ref(), Handoff::FullHistory),
@@ -159,12 +174,27 @@ impl Resolved {
         self.drafting_model.value.model().cloned()
     }
 
-    /// What a new draft keeps.
+    /// The model a new draft on omp switches to; none continues on the
+    /// session's.
+    pub fn omp_model_override(&self) -> Option<ModelOverride> {
+        self.omp_drafting_model.value.model().cloned()
+    }
+
+    /// What a new draft on pi keeps.
     pub fn draft_settings(&self) -> DraftSettings {
+        self.settings_with(&self.selection_model.value)
+    }
+
+    /// What a new draft on omp keeps: its selection model is omp's.
+    pub fn omp_draft_settings(&self) -> DraftSettings {
+        self.settings_with(&self.omp_selection_model.value)
+    }
+
+    fn settings_with(&self, selection_model: &SelectionModel) -> DraftSettings {
         DraftSettings {
             instructions: self.instructions.value.clone(),
             context_files: self.context_files.value,
-            selection_model: self.selection_model.value.model().map(|model| ModelChoice {
+            selection_model: selection_model.model().map(|model| ModelChoice {
                 provider: model.provider.clone(),
                 model_id: model.model_id.clone(),
                 thinking: model.thinking.as_str().to_owned(),
@@ -444,5 +474,60 @@ mod tests {
         assert_eq!(r.model_override(), None);
         assert_eq!(settings.directories[0].override_count(), 1);
         assert_eq!(settings.directories[1].override_count(), 1);
+    }
+
+    #[test]
+    fn omp_fields_cascade_apart_from_pi_s() {
+        let (_t, home) = home();
+        let mut settings = Settings::default();
+        let r = settings.resolve(&home, &home);
+        assert_eq!(r.omp_profile.value, None);
+        assert_eq!(r.omp_model_override(), None);
+        assert_eq!(r.omp_draft_settings(), DraftSettings::default());
+
+        settings.defaults.backend = Some(DraftBackend::Omp);
+        settings.defaults.selection_model =
+            Some(SelectionModel::Model(model("haiku", ThinkingLevel::Low)));
+        settings.defaults.omp_profile = Some("~/.omp/profiles/work/agent".into());
+        settings.defaults.omp_drafting_model =
+            Some(DraftingModel::Model(model("opus", ThinkingLevel::Auto)));
+        let mut work = Rule::new("~/work".into());
+        work.scope.omp_selection_model =
+            Some(SelectionModel::Model(model("sonnet", ThinkingLevel::Auto)));
+        settings.directories = vec![work];
+
+        let r = settings.resolve(&home.join("work"), &home);
+        assert_eq!(r.backend.value, DraftBackend::Omp);
+        assert_eq!(
+            r.omp_profile,
+            Sourced {
+                value: Some(home.join(".omp/profiles/work/agent")),
+                source: Source::AllDirectories
+            }
+        );
+        assert_eq!(r.profile.value, None);
+        assert_eq!(r.model_override(), None);
+        assert_eq!(r.omp_model_override().unwrap().thinking, ThinkingLevel::Auto);
+        assert_eq!(r.omp_selection_model.source, Source::Rule(0));
+        assert_eq!(
+            r.omp_draft_settings().selection_model,
+            Some(ModelChoice {
+                provider: "anthropic".into(),
+                model_id: "sonnet".into(),
+                thinking: "auto".into(),
+            })
+        );
+        assert_eq!(
+            r.draft_settings().selection_model.unwrap().model_id,
+            "haiku"
+        );
+        assert_eq!(settings.directories[0].override_count(), 1);
+
+        let json = serde_json::to_value(&settings.defaults).unwrap();
+        assert_eq!(json["backend"], "omp");
+        assert_eq!(json["omp_profile"], "~/.omp/profiles/work/agent");
+        assert_eq!(json["omp_drafting_model"]["model"]["thinking"], "auto");
+        let back: Scope = serde_json::from_value(json).unwrap();
+        assert_eq!(back, settings.defaults);
     }
 }

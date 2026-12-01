@@ -1,7 +1,7 @@
 //! The chat's model control: shows the model and thinking setting the
 //! agent resolved for the draft's session, switches the model with a
 //! [`ModelPicker`] and the thinking setting with a menu: pi's thinking
-//! level, or Claude Code's effort.
+//! level, omp's (which can be `auto`), or Claude Code's effort.
 //!
 //! What it shows always comes from the agent: the owner passes the state of
 //! each new agent process ([`Event::Ready`](draftmux_agent::Event)), and a
@@ -31,6 +31,10 @@ use crate::theme;
 pub enum Backend {
     /// A pi agent on the profile with this name.
     Pi {
+        profile_name: SharedString,
+    },
+    /// An omp agent on the profile with this name.
+    Omp {
         profile_name: SharedString,
     },
     Claude,
@@ -126,7 +130,7 @@ impl ChatModel {
         }
         let current = self.current();
         let profile_name: SharedString = match &self.backend {
-            Backend::Pi { profile_name } => profile_name.clone(),
+            Backend::Pi { profile_name } | Backend::Omp { profile_name } => profile_name.clone(),
             Backend::Claude => "Claude Code".into(),
         };
         let picker = cx.new(|cx| {
@@ -226,7 +230,7 @@ impl ChatModel {
         }
         let set = self.agent.set_thinking(level);
         let what = match self.backend {
-            Backend::Pi { .. } => "Couldn’t change the thinking level",
+            Backend::Pi { .. } | Backend::Omp { .. } => "Couldn’t change the thinking level",
             Backend::Claude => "Couldn’t change the effort",
         };
         self.apply(set, what, cx);
@@ -273,15 +277,20 @@ impl ChatModel {
     fn label(&self) -> (SharedString, Option<SharedString>) {
         let prefix = match self.backend {
             Backend::Pi { .. } => "π",
+            Backend::Omp { .. } => "omp",
             Backend::Claude => "Claude",
         };
         let Some(state) = &self.state else {
             return (format!("{prefix} …").into(), None);
         };
         match (&self.backend, &state.model) {
-            (Backend::Pi { .. }, None) => ("π no model".into(), None),
+            (Backend::Pi { .. } | Backend::Omp { .. }, None) => {
+                (format!("{prefix} no model").into(), None)
+            }
             // The tooltip names the provider.
-            (Backend::Pi { .. }, Some(model)) => (format!("π {}", model.id).into(), None),
+            (Backend::Pi { .. } | Backend::Omp { .. }, Some(model)) => {
+                (format!("{prefix} {}", model.id).into(), None)
+            }
             (Backend::Claude, None) => match &state.running {
                 Some(running) => (format!("Claude {running}").into(), None),
                 None => ("Claude default model".into(), None),
@@ -302,12 +311,12 @@ impl ChatModel {
             return "Click to switch the model".into();
         };
         match (&self.backend, &state.model) {
-            (Backend::Pi { .. }, Some(model)) => format!(
+            (Backend::Pi { .. } | Backend::Omp { .. }, Some(model)) => format!(
                 "{}/{}. Click to switch the model.",
                 model.provider, model.id
             )
             .into(),
-            (Backend::Pi { .. }, None) => "Click to switch the model".into(),
+            (Backend::Pi { .. } | Backend::Omp { .. }, None) => "Click to switch the model".into(),
             (Backend::Claude, model) => {
                 let chosen = match model {
                     Some(model) => format!("Set to {}", model.id),
@@ -329,7 +338,7 @@ impl ChatModel {
     fn thinking(&self) -> Option<SharedString> {
         let state = self.state.as_ref()?;
         match self.backend {
-            Backend::Pi { .. } => {
+            Backend::Pi { .. } | Backend::Omp { .. } => {
                 state.model.as_ref()?;
                 state.thinking.clone().map(Into::into)
             }
@@ -337,15 +346,15 @@ impl ChatModel {
         }
     }
 
-    /// Whether the model takes a thinking setting but the one shown: pi
-    /// lists only `off` for a model that doesn't think, and Claude no
+    /// Whether the model takes a thinking setting but the one shown: pi and
+    /// omp list only `off` for a model that doesn't think, and Claude no
     /// efforts for a model without them. Unknown counts as changeable, so
     /// a click reads the levels.
     fn changeable(&self) -> bool {
         self.levels
             .as_ref()
             .is_none_or(|levels| match self.backend {
-                Backend::Pi { .. } => levels.len() > 1,
+                Backend::Pi { .. } | Backend::Omp { .. } => levels.len() > 1,
                 Backend::Claude => !levels.is_empty(),
             })
     }
@@ -356,9 +365,13 @@ impl ChatModel {
             .as_ref()
             .is_some_and(|state| state.thinking.is_none());
         match (&self.backend, self.changeable()) {
-            (Backend::Pi { .. }, false) => "The model doesn’t think.".into(),
+            (Backend::Pi { .. } | Backend::Omp { .. }, false) => "The model doesn’t think.".into(),
             (Backend::Claude, false) => "The model has no effort setting.".into(),
-            (Backend::Pi { .. }, true) => {
+            (Backend::Omp { .. }, true) if thinking == AUTO => {
+                "omp picks the thinking level for each prompt. Click to change it for this draft."
+                    .into()
+            }
+            (Backend::Pi { .. } | Backend::Omp { .. }, true) => {
                 format!("Thinking level {thinking}. Click to change it for this draft.").into()
             }
             (Backend::Claude, true) if auto => {
@@ -374,7 +387,7 @@ impl ChatModel {
     fn menu_items(&self) -> Vec<MenuItem<Option<String>>> {
         let current = self.state.as_ref().and_then(|state| state.thinking.clone());
         let heading = match self.backend {
-            Backend::Pi { .. } => "Thinking",
+            Backend::Pi { .. } | Backend::Omp { .. } => "Thinking",
             Backend::Claude => "Effort",
         };
         let item =
@@ -397,17 +410,18 @@ impl ChatModel {
         if self.agent.capabilities().default_thinking {
             items.push(item(AUTO.into(), None, Some("Model default")));
         }
-        items.extend(
-            self.levels
-                .iter()
-                .flatten()
-                .map(|level| item(level.clone().into(), Some(level.clone()), None)),
-        );
+        // omp lists `auto` with its levels; it is chosen per prompt.
+        let omp = matches!(self.backend, Backend::Omp { .. });
+        items.extend(self.levels.iter().flatten().map(|level| {
+            let detail = (omp && level == AUTO).then_some("Per prompt");
+            item(level.clone().into(), Some(level.clone()), detail)
+        }));
         items
     }
 }
 
-/// What the footer shows when the backend picks the thinking setting.
+/// What the footer shows when the backend picks the thinking setting, and
+/// omp's level that picks one for each prompt.
 const AUTO: &str = "auto";
 
 impl Render for ChatModel {

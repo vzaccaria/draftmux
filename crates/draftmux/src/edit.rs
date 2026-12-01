@@ -3,16 +3,17 @@
 //!
 //! The draft starts with the file's text and is linked to it, so Save writes
 //! it back. Its agent session starts empty, in the file's directory: on pi
-//! when the settings choose pi, else on Claude Code when the app can run it,
-//! else on pi. A file an active draft is already linked to focuses that
-//! draft instead.
+//! or omp when the settings choose it, else on Claude Code when the app can
+//! run it, else on pi. A file an active draft is already linked to focuses
+//! that draft instead.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use draftmux_settings::{DraftBackend, Resolved, Settings};
 use draftmux_storage::{
-    Backend, ClaudeSession, Draft, DraftSettings, LinkedFile, NewDraft, PiSession, Store, Target,
+    Backend, ClaudeSession, Draft, DraftSettings, LinkedFile, NewDraft, OmpSession, PiSession,
+    Store, Target,
 };
 
 use crate::{ipc, open, source};
@@ -119,33 +120,39 @@ fn create(store: &Store, settings: &Settings, path: PathBuf, env: &Env) -> Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentKind {
     Pi,
+    Omp,
     Claude,
 }
 
-/// The agent a new draft without a source session runs on: pi when the
-/// settings choose pi, else Claude Code when the app can run it, else pi.
+/// The agent a new draft without a source session runs on: pi or omp when
+/// the settings choose it, else Claude Code when the app can run it, else
+/// pi.
 pub fn agent_kind(resolved: &Resolved, env: &Env) -> AgentKind {
-    if resolved.backend.value == DraftBackend::SameAsSource && (env.claude)().is_ok() {
-        AgentKind::Claude
-    } else {
-        AgentKind::Pi
+    match resolved.backend.value {
+        DraftBackend::Pi => AgentKind::Pi,
+        DraftBackend::Omp => AgentKind::Omp,
+        DraftBackend::SameAsSource if (env.claude)().is_ok() => AgentKind::Claude,
+        DraftBackend::SameAsSource => AgentKind::Pi,
     }
 }
 
 /// The draft settings to keep with a new session on `kind`.
 pub fn session_settings(kind: AgentKind, resolved: &Resolved) -> DraftSettings {
-    let mut settings = resolved.draft_settings();
-    if kind == AgentKind::Claude {
-        // Pi's; the Claude session keeps its own.
-        settings.selection_model = None;
+    match kind {
+        AgentKind::Pi => resolved.draft_settings(),
+        AgentKind::Omp => resolved.omp_draft_settings(),
+        AgentKind::Claude => DraftSettings {
+            // pi's; the Claude session keeps its own.
+            selection_model: None,
+            ..resolved.draft_settings()
+        },
     }
-    settings
 }
 
 /// A new, empty session on `kind` in `cwd`, with the settings `resolved`
-/// for it. A pi session's file is written into `session_dir`; a Claude Code
-/// session is created when it first runs. `claude_config_dir` is the
-/// caller's `CLAUDE_CONFIG_DIR`.
+/// for it. A pi or omp session's file is written into `session_dir`; a
+/// Claude Code session is created when it first runs. `claude_config_dir`
+/// is the caller's `CLAUDE_CONFIG_DIR`.
 pub fn empty_session(
     kind: AgentKind,
     cwd: &Path,
@@ -188,6 +195,22 @@ pub fn empty_session(
                 .write_into(session_dir)?;
             Ok(Backend::Pi(PiSession {
                 agent_dir,
+                session_file: Some(file),
+            }))
+        }
+        AgentKind::Omp => {
+            let profile = source::settings_omp_profile(resolved.omp_profile.value.as_deref(), home);
+            // Without an override the session names no model and omp
+            // starts it on the profile's default.
+            let model = match resolved.omp_model_override() {
+                Some(model) => open::model_selection(model),
+                None => claude_convert::ModelSelection::default(),
+            };
+            let file = claude_convert::empty(cwd, &model, claude_convert::Agent::Omp)
+                .write_into(session_dir)?;
+            Ok(Backend::Omp(OmpSession {
+                agent_dir: profile.dir,
+                profile: profile.name,
                 session_file: Some(file),
             }))
         }
@@ -265,6 +288,37 @@ mod tests {
         settings.defaults.backend = Some(DraftBackend::Pi);
         let draft = find_or_create(&store, &settings, &file, &env).unwrap();
         assert!(draft.meta.pi().is_some());
+    }
+
+    #[test]
+    fn runs_on_omp_in_its_settings_profile_when_settings_choose_omp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let store = Store::new(home.join("drafts"));
+        let file = home.join("notes.md");
+        std::fs::write(&file, "# Notes\n").unwrap();
+        let profile = home.join(".omp/profiles/work/agent");
+        std::fs::create_dir_all(&profile).unwrap();
+        let claude = || Ok(());
+        let mut settings = Settings::default();
+        settings.defaults.backend = Some(DraftBackend::Omp);
+        settings.defaults.omp_profile = Some("~/.omp/profiles/work/agent".into());
+        let selection = draftmux_pi_rpc::ModelOverride {
+            provider: "anthropic".into(),
+            model_id: "claude-haiku-5-5".into(),
+            thinking: draftmux_pi_rpc::ThinkingLevel::Auto,
+        };
+        settings.defaults.omp_selection_model =
+            Some(draftmux_settings::SelectionModel::Model(selection));
+
+        let draft = find_or_create(&store, &settings, &file, &env(home, &claude)).unwrap();
+        let omp = draft.meta.omp().expect("not on omp");
+        assert_eq!(omp.agent_dir, profile);
+        assert_eq!(omp.profile.as_deref(), Some("work"));
+        assert!(omp.session_file.as_ref().unwrap().is_file());
+        let kept = draft.meta.settings.selection_model.as_ref().unwrap();
+        assert_eq!(kept.thinking, "auto");
+        assert_eq!(store.load(&draft.id).unwrap().meta, draft.meta);
     }
 
     #[test]

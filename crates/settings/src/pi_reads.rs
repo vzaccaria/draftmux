@@ -1,9 +1,17 @@
-//! What pi reads in a directory, predicted from files, for the Settings
-//! window's read-only panel. Follows pi 1.5.0: project settings are
+//! What pi or omp reads in a directory, for the Settings window's
+//! read-only panel.
+//!
+//! pi's is predicted from files and follows pi 1.5.0: project settings are
 //! `<dir>/.pi/settings.json`, loaded only when the project is trusted;
 //! context files load regardless of trust. A profile extension can still
 //! decide trust at runtime, so this is a preview; a running draft's own pi
 //! reports the real status.
+//!
+//! omp 19 has no project trust and reads `<dir>/.omp/config.yml` as
+//! project settings. It finds context files through many sources (its own
+//! `.omp` folders, `AGENTS.md` and `CLAUDE.md` up the tree, `.claude`,
+//! `.agents`, extra names from its settings), so they are read from the
+//! system prompt omp reports instead of predicted.
 
 use std::path::{Path, PathBuf};
 
@@ -40,7 +48,7 @@ pub struct PiReads {
     pub context_files: Vec<ContextFile>,
 }
 
-/// `<dir>/.pi/settings.json`.
+/// `<dir>/.pi/settings.json`, or omp's `<dir>/.omp/config.yml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSettings {
     pub path: PathBuf,
@@ -65,12 +73,17 @@ pub enum Trust {
     NotDecided,
     /// The profile's `trust.json` couldn't be read; pi fails to start.
     Unreadable(String),
+    /// omp, which has no project trust: it always loads the project.
+    NoTrust,
 }
 
 impl Trust {
     /// Whether pi loads the project's `.pi/` resources.
     pub fn loads_project(&self) -> bool {
-        matches!(self, Trust::Trusted { .. } | Trust::TrustedByDefault)
+        matches!(
+            self,
+            Trust::Trusted { .. } | Trust::TrustedByDefault | Trust::NoTrust
+        )
     }
 }
 
@@ -208,6 +221,94 @@ fn context_files(dir: &Path, profile: &Path) -> Vec<ContextFile> {
         }
     }
     files
+}
+
+/// What omp reads in `dir` apart from context files, which
+/// [`omp_context_files`] finds in the system prompt omp reports.
+pub fn omp_reads(dir: &Path) -> PiReads {
+    let settings_path = dir.join(".omp/config.yml");
+    PiReads {
+        project_settings: settings_path
+            .is_file()
+            .then(|| omp_project_settings(settings_path)),
+        trust: Trust::NoTrust,
+        context_files: Vec::new(),
+    }
+}
+
+/// The context files in a system prompt omp reported for a session
+/// (`systemPrompt` in its `get_state`), in the order it lists them: each
+/// is a `<file path="…">` block. Files in the `profile` folder count as the
+/// profile's own.
+pub fn omp_context_files(system_prompt: &[String], profile: &Path) -> Vec<ContextFile> {
+    const OPEN: &str = "<file path=\"";
+    let mut files: Vec<ContextFile> = Vec::new();
+    for part in system_prompt {
+        for line in part.lines() {
+            let Some(path) = line
+                .trim_start()
+                .strip_prefix(OPEN)
+                .and_then(|rest| rest.strip_suffix("\">"))
+            else {
+                continue;
+            };
+            let path = PathBuf::from(path);
+            if !files.iter().any(|file| file.path == path) {
+                files.push(ContextFile {
+                    from_profile: path.starts_with(profile),
+                    path,
+                });
+            }
+        }
+    }
+    files
+}
+
+/// `.omp/config.yml`: the `default` model role, written `provider/id` with
+/// an optional `:level`, and `defaultThinkingLevel` unless the role names
+/// a level.
+fn omp_project_settings(path: PathBuf) -> ProjectSettings {
+    let parsed = std::fs::read(&path)
+        .map_err(|err| err.to_string())
+        .and_then(|bytes| {
+            serde_yaml_ng::from_slice::<Value>(&bytes).map_err(|err| err.to_string())
+        });
+    match parsed {
+        Ok(config) => {
+            let (model, level) = match config["modelRoles"]["default"].as_str() {
+                Some(role) => {
+                    let (model, level) = split_omp_role(role);
+                    (Some(model.to_owned()), level)
+                }
+                None => (None, None),
+            };
+            ProjectSettings {
+                model,
+                thinking: level
+                    .or(config["defaultThinkingLevel"].as_str())
+                    .map(str::to_owned),
+                path,
+                error: None,
+            }
+        }
+        Err(err) => ProjectSettings {
+            path,
+            model: None,
+            thinking: None,
+            error: Some(err),
+        },
+    }
+}
+
+/// `provider/id:level` → (`provider/id`, `level`). A suffix that isn't a
+/// thinking level is part of the ID, as in `ollama-cloud/clef:27b`.
+fn split_omp_role(role: &str) -> (&str, Option<&str>) {
+    match role.rsplit_once(':') {
+        Some((model, level)) if draftmux_pi_rpc::ThinkingLevel::parse(level).is_some() => {
+            (model, Some(level))
+        }
+        _ => (role, None),
+    }
 }
 
 #[cfg(test)]
@@ -354,5 +455,66 @@ mod tests {
                 (f.project.join("AGENTS.md"), false),
             ]
         );
+    }
+
+    #[test]
+    fn omp_needs_no_trust_and_reads_its_config_yml() {
+        let f = fixture();
+        let r = omp_reads(&f.project);
+        assert_eq!(r.trust, Trust::NoTrust);
+        assert!(r.trust.loads_project());
+        assert_eq!(r.project_settings, None);
+
+        fs::create_dir_all(f.project.join(".omp")).unwrap();
+        let config = f.project.join(".omp/config.yml");
+        fs::write(
+            &config,
+            "modelRoles:\n  smol: openai/gpt-6:low\n  default: ollama-cloud/clef:27b:max\n\
+             defaultThinkingLevel: auto\n",
+        )
+        .unwrap();
+        let settings = omp_reads(&f.project).project_settings.unwrap();
+        assert_eq!(settings.path, config);
+        assert_eq!(settings.model.as_deref(), Some("ollama-cloud/clef:27b"));
+        assert_eq!(settings.thinking.as_deref(), Some("max"));
+
+        // Without a level on the role, the default level applies.
+        fs::write(
+            &config,
+            "modelRoles:\n  default: ollama-cloud/clef:27b\ndefaultThinkingLevel: auto\n",
+        )
+        .unwrap();
+        let settings = omp_reads(&f.project).project_settings.unwrap();
+        assert_eq!(settings.model.as_deref(), Some("ollama-cloud/clef:27b"));
+        assert_eq!(settings.thinking.as_deref(), Some("auto"));
+
+        fs::write(&config, "modelRoles: [").unwrap();
+        assert!(omp_reads(&f.project).project_settings.unwrap().error.is_some());
+    }
+
+    #[test]
+    fn omp_context_files_come_from_the_system_prompt() {
+        let profile = Path::new("/home/me/.omp/agent");
+        // Shaped like omp 19.4.0's `systemPrompt`.
+        let prompt = [
+            "You are omp.\n<project-context>\n<repo-rules>\nMUST follow these context files:\n\
+             <file path=\"/home/me/.omp/agent/AGENTS.md\">\n# Mine\n</file>\n\
+             <file path=\"/work/app/AGENTS.md\">\n# App\n<file path=\"/work/app/AGENTS.md\">\n</file>\n\
+             </repo-rules>"
+                .to_owned(),
+            "Tools: read, write".to_owned(),
+        ];
+        let files: Vec<(PathBuf, bool)> = omp_context_files(&prompt, profile)
+            .into_iter()
+            .map(|c| (c.path, c.from_profile))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                (profile.join("AGENTS.md"), true),
+                (PathBuf::from("/work/app/AGENTS.md"), false),
+            ]
+        );
+        assert!(omp_context_files(&[], profile).is_empty());
     }
 }

@@ -20,7 +20,9 @@ use draftmux_storage::Target;
 use serde::{Deserialize, Serialize};
 
 pub use matching::{expand_home, tilde_path};
-pub use pi_reads::{ContextFile, PiReads, ProjectSettings, Trust, pi_reads};
+pub use pi_reads::{
+    ContextFile, PiReads, ProjectSettings, Trust, omp_context_files, omp_reads, pi_reads,
+};
 pub use resolve::{Resolved, Source, Sourced};
 
 /// Alternatives a selection action asks for unless set.
@@ -31,6 +33,11 @@ pub const ALTERNATIVES: std::ops::RangeInclusive<usize> = 1..=5;
 /// The profile pi uses when nothing names one.
 pub fn default_profile(home: &Path) -> PathBuf {
     home.join(".pi").join("agent")
+}
+
+/// The profile omp uses when nothing names one: its default profile.
+pub fn default_omp_profile(home: &Path) -> PathBuf {
+    home.join(".omp").join("agent")
 }
 
 /// Contents of `settings.json`.
@@ -122,6 +129,16 @@ pub struct Scope {
     /// The selection model of drafts on Claude Code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_selection_model: Option<ClaudeSelectionModel>,
+    /// omp profile folder (`~/.omp/agent` or
+    /// `~/.omp/profiles/<name>/agent`), `~` collapsed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omp_profile: Option<PathBuf>,
+    /// The model of drafts on omp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omp_drafting_model: Option<DraftingModel>,
+    /// The selection model of drafts on omp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omp_selection_model: Option<SelectionModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<DraftBackend>,
     /// What a handed-off draft starts from.
@@ -167,6 +184,9 @@ impl Rule {
             s.selection_model.is_some(),
             s.claude_drafting_model.is_some(),
             s.claude_selection_model.is_some(),
+            s.omp_profile.is_some(),
+            s.omp_drafting_model.is_some(),
+            s.omp_selection_model.is_some(),
             s.backend.is_some(),
             s.handoff.is_some(),
             s.target.is_some(),
@@ -222,8 +242,10 @@ pub enum DraftBackend {
     /// pi, converting a Claude Code transcript to a pi session.
     Pi,
     /// The source's own agent: a Claude Code transcript continues on Claude
-    /// Code, a pi session on pi.
+    /// Code, a pi session on pi, an omp session on omp.
     SameAsSource,
+    /// oh-my-pi (`omp`), in the omp profile the settings choose.
+    Omp,
 }
 
 /// What a handed-off draft starts from.

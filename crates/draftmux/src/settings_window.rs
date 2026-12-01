@@ -11,26 +11,28 @@ mod widgets;
 
 use std::path::{Path, PathBuf};
 
-use draftmux_pi_profiles::{Availability, ModelRef, availability};
+use draftmux_pi_profiles::{Availability, Defaults, ModelRef, OmpProfile, availability};
 use draftmux_pi_rpc::{ModelOverride, ThinkingLevel};
 use draftmux_settings::{
-    ALTERNATIVES, ClaudeDraftingModel, ClaudeSelectionModel, DraftBackend, DraftingModel, Handoff,
-    PiReads, Resolved, Rule, Scope, SelectionModel, Settings, Source, Trust, default_profile,
-    pi_reads, tilde_path,
+    ALTERNATIVES, ClaudeDraftingModel, ClaudeSelectionModel, ContextFile, DraftBackend,
+    DraftingModel, Handoff, PiReads, Resolved, Rule, Scope, SelectionModel, Settings, Source,
+    Trust, default_omp_profile, default_profile, omp_context_files, omp_reads, pi_reads,
+    tilde_path,
 };
 use draftmux_storage::Target;
 use editor::{Editor, EditorEvent, EditorStyle};
 use gpui::{
     Anchor, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Global,
-    KeyBinding, MouseButton, PathPromptOptions, SharedString, Subscription, TitlebarOptions,
+    KeyBinding, MouseButton, PathPromptOptions, SharedString, Subscription, Task, TitlebarOptions,
     Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle,
     WindowOptions, actions, anchored, deferred, div, font, point, prelude::*, px, size, svg,
 };
+use shell_env::ShellEnv;
 
 use crate::app_settings::AppSettings;
 use crate::assets::{FOLDER_ICON, GEAR_ICON, GLOBE_ICON, PLUS_ICON, SPARK_ICON};
 use crate::model_picker::{ModelPicker, PickerEvent};
-use crate::profiles::{ModelList, ProfileCatalog};
+use crate::profiles::{ModelList, ProfileCatalog, omp_system_prompt};
 use crate::scrollbar::{ScrollbarState, scrollbar};
 use crate::theme::{self, MONO, Palette};
 use crate::update::{self, Origin, Updater};
@@ -93,12 +95,15 @@ enum Page {
 enum ModelField {
     Drafting,
     Selection,
+    OmpDrafting,
+    OmpSelection,
 }
 
 /// A field with a pop-up menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Profile,
+    OmpProfile,
     Model(ModelField),
     Thinking(ModelField),
     Target,
@@ -147,16 +152,28 @@ fn handoff_label(handoff: Handoff) -> SharedString {
 fn backend_label(backend: DraftBackend) -> SharedString {
     match backend {
         DraftBackend::Pi => "pi".into(),
+        DraftBackend::Omp => "omp".into(),
         DraftBackend::SameAsSource => "Same as source".into(),
     }
 }
 
 impl ModelField {
+    /// A field of drafts on omp, whose models come from an omp profile.
+    fn omp(self) -> bool {
+        matches!(self, ModelField::OmpDrafting | ModelField::OmpSelection)
+    }
+
+    fn drafting(self) -> bool {
+        matches!(self, ModelField::Drafting | ModelField::OmpDrafting)
+    }
+
     /// Whether `scope` sets the field.
     fn is_set(self, scope: &Scope) -> bool {
         match self {
             ModelField::Drafting => scope.drafting_model.is_some(),
             ModelField::Selection => scope.selection_model.is_some(),
+            ModelField::OmpDrafting => scope.omp_drafting_model.is_some(),
+            ModelField::OmpSelection => scope.omp_selection_model.is_some(),
         }
     }
 
@@ -165,6 +182,8 @@ impl ModelField {
         match self {
             ModelField::Drafting => scope.drafting_model.as_ref()?.model(),
             ModelField::Selection => scope.selection_model.as_ref()?.model(),
+            ModelField::OmpDrafting => scope.omp_drafting_model.as_ref()?.model(),
+            ModelField::OmpSelection => scope.omp_selection_model.as_ref()?.model(),
         }
     }
 
@@ -173,6 +192,8 @@ impl ModelField {
         match self {
             ModelField::Drafting => resolved.drafting_model.value.model(),
             ModelField::Selection => resolved.selection_model.value.model(),
+            ModelField::OmpDrafting => resolved.omp_drafting_model.value.model(),
+            ModelField::OmpSelection => resolved.omp_selection_model.value.model(),
         }
     }
 
@@ -180,14 +201,16 @@ impl ModelField {
         match self {
             ModelField::Drafting => resolved.drafting_model.source,
             ModelField::Selection => resolved.selection_model.source,
+            ModelField::OmpDrafting => resolved.omp_drafting_model.source,
+            ModelField::OmpSelection => resolved.omp_selection_model.source,
         }
     }
 
     /// What the field shows when it names no model.
     fn follows(self) -> &'static str {
-        match self {
-            ModelField::Drafting => "Same as session",
-            ModelField::Selection => "Same as drafting",
+        match self.drafting() {
+            true => "Same as session",
+            false => "Same as drafting",
         }
     }
 
@@ -197,6 +220,56 @@ impl ModelField {
             None => self.follows().into(),
         }
     }
+
+    /// Makes the field in `scope` follow the session or the drafting model.
+    fn follow(self, scope: &mut Scope) {
+        match self {
+            ModelField::Drafting => scope.drafting_model = Some(DraftingModel::Session),
+            ModelField::Selection => scope.selection_model = Some(SelectionModel::Drafting),
+            ModelField::OmpDrafting => scope.omp_drafting_model = Some(DraftingModel::Session),
+            ModelField::OmpSelection => {
+                scope.omp_selection_model = Some(SelectionModel::Drafting)
+            }
+        }
+    }
+
+    fn set(self, scope: &mut Scope, model: ModelOverride) {
+        match self {
+            ModelField::Drafting => scope.drafting_model = Some(DraftingModel::Model(model)),
+            ModelField::Selection => scope.selection_model = Some(SelectionModel::Model(model)),
+            ModelField::OmpDrafting => {
+                scope.omp_drafting_model = Some(DraftingModel::Model(model))
+            }
+            ModelField::OmpSelection => {
+                scope.omp_selection_model = Some(SelectionModel::Model(model))
+            }
+        }
+    }
+
+    fn reset(self, scope: &mut Scope) {
+        match self {
+            ModelField::Drafting => scope.drafting_model = None,
+            ModelField::Selection => scope.selection_model = None,
+            ModelField::OmpDrafting => scope.omp_drafting_model = None,
+            ModelField::OmpSelection => scope.omp_selection_model = None,
+        }
+    }
+
+    /// The thinking levels the field offers: pi's, and for omp `auto` too.
+    fn levels(self) -> impl Iterator<Item = ThinkingLevel> {
+        self.omp()
+            .then_some(ThinkingLevel::Auto)
+            .into_iter()
+            .chain(ThinkingLevel::ALL)
+    }
+}
+
+/// The context files omp reports for a rule's directory, read by asking
+/// omp, which takes a moment.
+enum OmpContext {
+    Loading,
+    Loaded(Vec<ContextFile>),
+    Failed(SharedString),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +277,7 @@ enum Choice {
     /// Unset the field.
     Inherit,
     Profile(PathBuf),
+    OmpProfile(PathBuf),
     /// Follow the session's model (drafting) or the drafting model
     /// (selection).
     Follow(ModelField),
@@ -227,8 +301,13 @@ pub struct SettingsWindow {
     picker: Option<(ModelField, Entity<ModelPicker>, Subscription)>,
     instructions: Entity<Editor>,
     action_editor: Option<selection_actions::ActionEditor>,
-    /// What pi reads in the current rule's directory.
+    /// What pi, or omp when the scope's drafts run on it, reads in the
+    /// current rule's directory.
     pi_reads: Option<PiReads>,
+    /// The context files omp reports for the current rule's directory and
+    /// omp profile, which the read is for, and the read under way.
+    omp_context: Option<((PathBuf, PathBuf), OmpContext)>,
+    _omp_context_read: Task<()>,
     error: Option<SharedString>,
     should_move: bool,
     _subscriptions: Vec<Subscription>,
@@ -277,6 +356,8 @@ impl SettingsWindow {
             instructions,
             action_editor: None,
             pi_reads: None,
+            omp_context: None,
+            _omp_context_read: Task::ready(()),
             error: None,
             should_move: false,
             _subscriptions: subscriptions,
@@ -333,14 +414,59 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn refresh_pi_reads(&mut self, cx: &App) {
-        self.pi_reads = match self.page {
-            Page::Rule(ix) => self.settings(cx).directories.get(ix).map(|rule| {
-                let dir = draftmux_settings::expand_home(&rule.path, &self.home);
-                pi_reads(&dir, &self.profile_dir(&self.resolved(cx)), &self.home)
-            }),
+    /// What the current rule's drafts read in its directory: pi's preview,
+    /// or omp's with the context files omp reports, asked for again only
+    /// when the directory or omp profile changes.
+    fn refresh_pi_reads(&mut self, cx: &mut Context<Self>) {
+        let dir = match self.page {
+            Page::Rule(ix) => self
+                .settings(cx)
+                .directories
+                .get(ix)
+                .map(|rule| draftmux_settings::expand_home(&rule.path, &self.home)),
             _ => None,
         };
+        let resolved = self.resolved(cx);
+        let Some(dir) = dir else {
+            self.pi_reads = None;
+            self.omp_context = None;
+            self._omp_context_read = Task::ready(());
+            return;
+        };
+        if resolved.backend.value != DraftBackend::Omp {
+            self.pi_reads = Some(pi_reads(&dir, &self.profile_dir(&resolved), &self.home));
+            self.omp_context = None;
+            self._omp_context_read = Task::ready(());
+            return;
+        }
+        self.pi_reads = Some(omp_reads(&dir));
+        let profile = self.omp_profile(&resolved, cx);
+        let key = (dir.clone(), profile.dir.clone());
+        if self.omp_context.as_ref().is_some_and(|(read, _)| *read == key) {
+            return;
+        }
+        self.omp_context = Some((key.clone(), OmpContext::Loading));
+        self._omp_context_read = cx.spawn(async move |this, cx| {
+            let env = cx.update(|cx| ShellEnv::ready(cx)).await;
+            let read = cx
+                .background_spawn(async move {
+                    let omp = env.omp()?;
+                    omp_system_prompt(env.command(omp), &profile, &dir)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some((read_key, context)) = &mut this.omp_context
+                    && *read_key == key
+                {
+                    *context = match read {
+                        Ok(prompt) => OmpContext::Loaded(omp_context_files(&prompt, &key.1)),
+                        Err(err) => OmpContext::Failed(format!("{err:#}").into()),
+                    };
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
     }
 
     /// Applies `change` to the settings and saves them.
@@ -399,12 +525,49 @@ impl SettingsWindow {
             .unwrap_or_else(|| default_profile(&self.home))
     }
 
-    fn profile_models(&self, dir: &Path, cx: &App) -> (SharedString, ModelList) {
+    /// The profile the scope runs omp with.
+    fn omp_profile_dir(&self, resolved: &Resolved) -> PathBuf {
+        resolved
+            .omp_profile
+            .value
+            .clone()
+            .unwrap_or_else(|| default_omp_profile(&self.home))
+    }
+
+    /// The omp profile at the scope's folder: one omp lists, with its name,
+    /// else the folder run as is.
+    fn omp_profile(&self, resolved: &Resolved, cx: &App) -> OmpProfile {
+        let dir = self.omp_profile_dir(resolved);
+        ProfileCatalog::global(cx)
+            .read(cx)
+            .omp_entry(&dir)
+            .map(|entry| entry.profile.clone())
+            .unwrap_or(OmpProfile { dir, name: None })
+    }
+
+    /// The name of the profile `field` lists models from, and its models.
+    fn field_models(
+        &self,
+        field: ModelField,
+        resolved: &Resolved,
+        cx: &App,
+    ) -> (SharedString, ModelList) {
         let catalog = ProfileCatalog::global(cx).read(cx);
-        match catalog.entry(dir) {
+        if field.omp() {
+            let dir = self.omp_profile_dir(resolved);
+            return match catalog.omp_entry(&dir) {
+                Some(entry) => (format!("omp {}", entry.name()).into(), entry.models.clone()),
+                None => (
+                    self.tilde(&dir).into(),
+                    ModelList::Failed("This omp profile folder doesn't exist".into()),
+                ),
+            };
+        }
+        let dir = self.profile_dir(resolved);
+        match catalog.entry(&dir) {
             Some(entry) => (entry.profile.name.clone().into(), entry.models.clone()),
             None => (
-                self.tilde(dir).into(),
+                self.tilde(&dir).into(),
                 ModelList::Failed("This profile folder isn't one Draftmux knows".into()),
             ),
         }
@@ -469,6 +632,10 @@ impl SettingsWindow {
                     self.profile_label(inherited.profile.value.as_deref(), cx),
                     own.profile.is_none(),
                 ),
+                Field::OmpProfile => (
+                    self.omp_profile_label(inherited.omp_profile.value.as_deref(), cx),
+                    own.omp_profile.is_none(),
+                ),
                 Field::Model(model_field) => {
                     (model_field.label(inherited), !model_field.is_set(&own))
                 }
@@ -526,6 +693,29 @@ impl SettingsWindow {
                     ));
                 }
             }
+            Field::OmpProfile => {
+                if !is_rule {
+                    items.push(item(
+                        format!("Default · {}", self.tilde(&default_omp_profile(&self.home)))
+                            .into(),
+                        own.omp_profile.is_none(),
+                        Choice::Inherit,
+                    ));
+                    items.push(separator());
+                }
+                let own_dir = own
+                    .omp_profile
+                    .as_ref()
+                    .map(|dir| draftmux_settings::expand_home(dir, &self.home));
+                for entry in ProfileCatalog::global(cx).read(cx).omp_entries() {
+                    let dir = &entry.profile.dir;
+                    items.push(item(
+                        format!("{} · {}", entry.name(), self.tilde(dir)).into(),
+                        own_dir.as_ref() == Some(dir),
+                        Choice::OmpProfile(dir.clone()),
+                    ));
+                }
+            }
             Field::Model(model_field) => {
                 let follows = match is_rule {
                     true => model_field.is_set(&own) && model_field.own_model(&own).is_none(),
@@ -551,7 +741,7 @@ impl SettingsWindow {
             }
             Field::Thinking(model_field) => {
                 let current = model_field.model(&resolved).map(|m| m.thinking);
-                for level in ThinkingLevel::ALL {
+                for level in model_field.levels() {
                     items.push(item(
                         level.as_str().into(),
                         current == Some(level),
@@ -583,7 +773,7 @@ impl SettingsWindow {
                     true => own.backend,
                     false => Some(resolved.backend.value),
                 };
-                for backend in [DraftBackend::SameAsSource, DraftBackend::Pi] {
+                for backend in [DraftBackend::SameAsSource, DraftBackend::Pi, DraftBackend::Omp] {
                     items.push(item(
                         backend_label(backend),
                         current == Some(backend),
@@ -667,14 +857,11 @@ impl SettingsWindow {
                 let dir = tilde_path(&dir, &self.home);
                 self.update_scope(|scope| scope.profile = Some(dir), cx)
             }
-            Choice::Follow(ModelField::Drafting) => self.update_scope(
-                |scope| scope.drafting_model = Some(DraftingModel::Session),
-                cx,
-            ),
-            Choice::Follow(ModelField::Selection) => self.update_scope(
-                |scope| scope.selection_model = Some(SelectionModel::Drafting),
-                cx,
-            ),
+            Choice::OmpProfile(dir) => {
+                let dir = tilde_path(&dir, &self.home);
+                self.update_scope(|scope| scope.omp_profile = Some(dir), cx)
+            }
+            Choice::Follow(model_field) => self.update_scope(|scope| model_field.follow(scope), cx),
             Choice::Thinking(model_field, level) => {
                 if let Some(model) = model_field.model(&self.resolved(cx)).cloned() {
                     self.set_model(
@@ -711,13 +898,7 @@ impl SettingsWindow {
     }
 
     fn set_model(&mut self, field: ModelField, model: ModelOverride, cx: &mut Context<Self>) {
-        self.update_scope(
-            |scope| match field {
-                ModelField::Drafting => scope.drafting_model = Some(DraftingModel::Model(model)),
-                ModelField::Selection => scope.selection_model = Some(SelectionModel::Model(model)),
-            },
-            cx,
-        );
+        self.update_scope(|scope| field.set(scope, model), cx);
     }
 
     /// Removes the current scope's own value of `field`.
@@ -725,12 +906,8 @@ impl SettingsWindow {
         self.update_scope(
             |scope| match field {
                 Field::Profile => scope.profile = None,
-                Field::Model(ModelField::Drafting) | Field::Thinking(ModelField::Drafting) => {
-                    scope.drafting_model = None
-                }
-                Field::Model(ModelField::Selection) | Field::Thinking(ModelField::Selection) => {
-                    scope.selection_model = None
-                }
+                Field::OmpProfile => scope.omp_profile = None,
+                Field::Model(model_field) | Field::Thinking(model_field) => model_field.reset(scope),
                 Field::Target => scope.target = None,
                 Field::Backend => scope.backend = None,
                 Field::Handoff => scope.handoff = None,
@@ -745,7 +922,7 @@ impl SettingsWindow {
 
     fn open_picker(&mut self, field: ModelField, window: &mut Window, cx: &mut Context<Self>) {
         let resolved = self.resolved(cx);
-        let (profile_name, models) = self.profile_models(&self.profile_dir(&resolved), cx);
+        let (profile_name, models) = self.field_models(field, &resolved, cx);
         let current = field.model(&resolved).map(model_ref);
         let picker = cx.new(|cx| {
             let mut picker = ModelPicker::new(profile_name, models, cx);
@@ -769,11 +946,7 @@ impl SettingsWindow {
                         this.close_picker(window, cx);
                     }
                     PickerEvent::Dismissed => this.close_picker(window, cx),
-                    PickerEvent::Retry => {
-                        let dir = this.profile_dir(&this.resolved(cx));
-                        ProfileCatalog::global(cx)
-                            .update(cx, |catalog, cx| catalog.reload(&dir, cx));
-                    }
+                    PickerEvent::Retry => this.reload_models(field, cx),
                 },
             );
         window.focus(&picker.focus_handle(cx), cx);
@@ -781,18 +954,40 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Lists again the models of the profile `field` picks from.
+    fn reload_models(&mut self, field: ModelField, cx: &mut Context<Self>) {
+        let resolved = self.resolved(cx);
+        let catalog = ProfileCatalog::global(cx);
+        if field.omp() {
+            let dir = self.omp_profile_dir(&resolved);
+            catalog.update(cx, |catalog, cx| catalog.reload_omp(&dir, cx));
+        } else {
+            let dir = self.profile_dir(&resolved);
+            catalog.update(cx, |catalog, cx| catalog.reload(&dir, cx));
+        }
+    }
+
     /// The thinking level a newly picked model starts on: the field's
-    /// current one, else the profile's default, else medium.
+    /// current one, else the profile's default, else medium. Only omp's
+    /// fields take `auto`.
     fn default_thinking(&self, field: ModelField, cx: &App) -> ThinkingLevel {
         let resolved = self.resolved(cx);
         if let Some(model) = field.model(&resolved) {
             return model.thinking;
         }
-        ProfileCatalog::global(cx)
-            .read(cx)
-            .entry(&self.profile_dir(&resolved))
-            .and_then(|entry| entry.defaults.as_ref().ok()?.thinking_level.as_deref())
+        let catalog = ProfileCatalog::global(cx).read(cx);
+        let level = match field.omp() {
+            true => catalog
+                .omp_entry(&self.omp_profile_dir(&resolved))
+                .and_then(|entry| entry.defaults.as_ref()?.as_ref().ok()?.thinking_level.clone()),
+            false => catalog
+                .entry(&self.profile_dir(&resolved))
+                .and_then(|entry| entry.defaults.as_ref().ok()?.thinking_level.clone()),
+        };
+        level
+            .as_deref()
             .and_then(ThinkingLevel::parse)
+            .filter(|&level| field.omp() || level != ThinkingLevel::Auto)
             .unwrap_or(ThinkingLevel::Medium)
     }
 
@@ -803,8 +998,8 @@ impl SettingsWindow {
     }
 
     fn refresh_picker_models(&mut self, cx: &mut Context<Self>) {
-        if let Some((_, picker, _)) = &self.picker {
-            let (_, models) = self.profile_models(&self.profile_dir(&self.resolved(cx)), cx);
+        if let Some((field, picker, _)) = &self.picker {
+            let (_, models) = self.field_models(*field, &self.resolved(cx), cx);
             picker.update(cx, |picker, cx| picker.set_models(models, cx));
         }
     }
@@ -865,6 +1060,15 @@ impl SettingsWindow {
             None => self.tilde(&dir).into(),
         }
     }
+
+    fn omp_profile_label(&self, dir: Option<&Path>, cx: &App) -> SharedString {
+        let dir = dir.map_or_else(|| default_omp_profile(&self.home), Path::to_owned);
+        let catalog = ProfileCatalog::global(cx).read(cx);
+        match catalog.omp_entry(&dir) {
+            Some(entry) => format!("{} · {}", entry.name(), self.tilde(&dir)).into(),
+            None => self.tilde(&dir).into(),
+        }
+    }
 }
 
 /// Gives each page its own scroll position.
@@ -906,6 +1110,32 @@ fn pick_folder(prompt: &'static str, cx: &App) -> impl Future<Output = Option<Pa
 
 fn model_ref(model: &ModelOverride) -> ModelRef {
     ModelRef::new(&model.provider, &model.model_id)
+}
+
+/// A profile's default model and thinking level, or why they couldn't be
+/// read.
+fn defaults_text(defaults: &Result<Defaults, SharedString>) -> String {
+    match defaults {
+        Ok(defaults) => match (&defaults.model, &defaults.thinking_level) {
+            (Some(model), Some(level)) => format!("Default {model}, {level} thinking"),
+            (Some(model), None) => format!("Default {model}"),
+            _ => "No default model".to_owned(),
+        },
+        Err(err) => err.to_string(),
+    }
+}
+
+/// How many models a profile lists and from which providers.
+fn models_text(models: &ModelList) -> String {
+    match models {
+        ModelList::Loading => "Listing models…".to_owned(),
+        ModelList::Failed(err) => err.to_string(),
+        ModelList::Loaded(models) => {
+            let mut providers: Vec<&str> = models.iter().map(|m| m.provider.as_str()).collect();
+            providers.dedup();
+            format!("{} models from {}", models.len(), providers.join(", "))
+        }
+    }
 }
 
 fn instructions_style(palette: &Palette) -> EditorStyle {
@@ -1263,8 +1493,9 @@ impl SettingsWindow {
             "Backend",
             vec![description(
                 c,
-                "Where Claude Code sessions continue when handed off without --backend. \
-                 pi sessions always continue on pi",
+                "Where sessions continue when handed off without --backend. pi moves Claude \
+                 Code sessions to pi, omp moves pi and Claude Code sessions to omp; omp \
+                 sessions always continue on omp. It also picks the agent of blank drafts",
             )],
             own.backend.is_some(),
             inherited.map(|i| i.backend.source),
@@ -1316,6 +1547,26 @@ impl SettingsWindow {
         );
         let drafting = self.model_row(ModelField::Drafting, own, resolved, inherited, cx);
         let selection = self.model_row(ModelField::Selection, own, resolved, inherited, cx);
+        let omp_profile_row = self.scoped_row(
+            Field::OmpProfile,
+            "Profile",
+            vec![description(
+                c,
+                "For drafts on omp that don't continue an omp session, which keeps its own",
+            )],
+            own.omp_profile.is_some(),
+            inherited.map(|i| i.omp_profile.source),
+            self.popup(
+                Field::OmpProfile,
+                self.omp_profile_label(resolved.omp_profile.value.as_deref(), cx),
+                own.omp_profile.is_none(),
+                None,
+                cx,
+            ),
+            cx,
+        );
+        let omp_drafting = self.model_row(ModelField::OmpDrafting, own, resolved, inherited, cx);
+        let omp_selection = self.model_row(ModelField::OmpSelection, own, resolved, inherited, cx);
         let context_on = resolved.context_files.value;
         let context_row = self.scoped_row(
             Field::ContextFiles,
@@ -1373,6 +1624,10 @@ impl SettingsWindow {
                 .into_any_element(),
             );
         }
+        form.push(group_title(c, "omp").into_any_element());
+        form.push(
+            group(c, vec![omp_profile_row, omp_drafting, omp_selection]).into_any_element(),
+        );
         form.push(group_title(c, "Claude Code").into_any_element());
         form.push(group(c, vec![claude_drafting, claude_selection]).into_any_element());
         form
@@ -1425,9 +1680,9 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = &Colors::get(cx);
-        let (title, desc) = match field {
-            ModelField::Drafting => ("Drafting model", "Chat and draft edits"),
-            ModelField::Selection => (
+        let (title, desc) = match field.drafting() {
+            true => ("Drafting model", "Chat and draft edits"),
+            false => (
                 "Selection model",
                 "Alternatives and actions on selected text",
             ),
@@ -1443,7 +1698,7 @@ impl SettingsWindow {
                     .into_any_element(),
             ),
             Some(model) => {
-                let (profile, models) = self.profile_models(&self.profile_dir(resolved), cx);
+                let (profile, models) = self.field_models(field, resolved, cx);
                 if let Some(list) = models.loaded()
                     && availability(Some(list), &model_ref(model)) == Availability::Missing
                 {
@@ -1454,7 +1709,7 @@ impl SettingsWindow {
                             model_ref(model)
                         ),
                     ));
-                } else if field == ModelField::Drafting {
+                } else if field.drafting() {
                     notes.push(description(
                         c,
                         "New drafts switch to this model, so their first reply re-reads the \
@@ -1630,23 +1885,42 @@ impl SettingsWindow {
         let Some(reads) = &self.pi_reads else {
             return Vec::new();
         };
+        // The scope's drafts run on omp: what omp reads, with the context
+        // files it reports.
+        let omp_context = self.omp_context.as_ref().map(|(_, context)| context);
+        let agent = if omp_context.is_some() { "omp" } else { "pi" };
         let profile = self.profile_dir(resolved);
-        let profile_name = self.profile_label(Some(&profile), cx);
+        let (runs_with, profile_name, profile_source) = match omp_context {
+            Some(_) => {
+                let omp = self.omp_profile(resolved, cx);
+                let runs_with = match &omp.name {
+                    Some(name) => format!("OMP_PROFILE={name}"),
+                    None => format!("PI_CODING_AGENT_DIR={}", self.tilde(&omp.dir)),
+                };
+                (
+                    runs_with,
+                    self.omp_profile_label(Some(&omp.dir), cx),
+                    resolved.omp_profile.source,
+                )
+            }
+            None => (
+                format!("PI_CODING_AGENT_DIR={}", self.tilde(&profile)),
+                self.profile_label(Some(&profile), cx),
+                resolved.profile.source,
+            ),
+        };
         let mut rows = vec![
             row(
                 div()
                     .flex()
                     .gap(px(4.))
-                    .child("Runs pi with")
-                    .child(mono(format!(
-                        "PI_CODING_AGENT_DIR={}",
-                        self.tilde(&profile)
-                    ))),
+                    .child(format!("Runs {agent} with"))
+                    .child(mono(runs_with)),
                 vec![description(
                     c,
                     format!(
                         "{profile_name} · {}",
-                        self.source_name(resolved.profile.source, cx)
+                        self.source_name(profile_source, cx)
                     ),
                 )],
                 badge(c, "Profile", BadgeKind::Pi),
@@ -1676,6 +1950,11 @@ impl SettingsWindow {
                 BadgeKind::Warning,
             ),
             Trust::Unreadable(err) => (err.clone(), "Unreadable", BadgeKind::Warning),
+            Trust::NoTrust => (
+                "omp has no project trust: it always reads the project's .omp/ folder".into(),
+                "No trust needed",
+                BadgeKind::Plain,
+            ),
         };
         rows.push(
             row(
@@ -1715,7 +1994,43 @@ impl SettingsWindow {
             );
         }
         let context_on = resolved.context_files.value;
-        for file in &reads.context_files {
+        let context_files: &[ContextFile] = match omp_context {
+            None => &reads.context_files,
+            Some(OmpContext::Loaded(files)) => files,
+            Some(OmpContext::Loading) => {
+                rows.push(
+                    row(
+                        "Context files",
+                        vec![description(c, "Asking omp which files it loads here…")],
+                        div(),
+                    )
+                    .into_any_element(),
+                );
+                &[]
+            }
+            Some(OmpContext::Failed(err)) => {
+                rows.push(
+                    row(
+                        "Context files",
+                        vec![warning(c, format!("omp didn't say which it loads: {err}"))],
+                        div(),
+                    )
+                    .into_any_element(),
+                );
+                &[]
+            }
+        };
+        if matches!(omp_context, Some(OmpContext::Loaded(files)) if files.is_empty()) {
+            rows.push(
+                row(
+                    "Context files",
+                    vec![description(c, "omp loads none here")],
+                    div(),
+                )
+                .into_any_element(),
+            );
+        }
+        for file in context_files {
             rows.push(
                 row(
                     mono(self.tilde(&file.path)),
@@ -1741,7 +2056,7 @@ impl SettingsWindow {
             );
         }
         let mut panel = vec![
-            group_title(c, "What pi reads here")
+            group_title(c, format!("What {agent} reads here"))
                 .child(
                     div()
                         .ml_auto()
@@ -1772,29 +2087,14 @@ impl SettingsWindow {
         let c = &Colors::get(cx);
         let catalog = ProfileCatalog::global(cx).read(cx);
         let default_profile = self.profile_label(None, cx);
+        let default_omp_profile = self.omp_profile_label(None, cx);
         let mut rows: Vec<AnyElement> = catalog
             .entries()
             .iter()
             .map(|entry| {
-                let defaults = match &entry.defaults {
-                    Ok(defaults) => match (&defaults.model, &defaults.thinking_level) {
-                        (Some(model), Some(level)) => format!("Default {model}, {level} thinking"),
-                        (Some(model), None) => format!("Default {model}"),
-                        _ => "No default model".to_owned(),
-                    },
-                    Err(err) => err.to_string(),
-                };
+                let defaults = defaults_text(&entry.defaults);
                 let missing_default = entry.default_availability() == Some(Availability::Missing);
-                let models = match &entry.models {
-                    ModelList::Loading => "Listing models…".to_owned(),
-                    ModelList::Failed(err) => err.to_string(),
-                    ModelList::Loaded(models) => {
-                        let mut providers: Vec<&str> =
-                            models.iter().map(|m| m.provider.as_str()).collect();
-                        providers.dedup();
-                        format!("{} models from {}", models.len(), providers.join(", "))
-                    }
-                };
+                let models = models_text(&entry.models);
                 row(
                     div()
                         .flex()
@@ -1819,6 +2119,52 @@ impl SettingsWindow {
                 .into_any_element()
             })
             .collect();
+        let mut omp_rows: Vec<AnyElement> = catalog
+            .omp_entries()
+            .iter()
+            .map(|entry| {
+                let defaults = match &entry.defaults {
+                    None => "Reading the defaults…".to_owned(),
+                    Some(defaults) => defaults_text(defaults),
+                };
+                let missing_default = entry.default_availability() == Some(Availability::Missing);
+                row(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(entry.name())
+                        .child(
+                            div()
+                                .text_color(c.muted)
+                                .child(mono(self.tilde(&entry.profile.dir))),
+                        ),
+                    vec![
+                        if missing_default {
+                            warning(c, format!("{defaults}, which omp doesn't list"))
+                        } else {
+                            description(c, defaults)
+                        },
+                        description(c, models_text(&entry.models)),
+                    ],
+                    div(),
+                )
+                .into_any_element()
+            })
+            .collect();
+        if omp_rows.is_empty() {
+            omp_rows.push(
+                row(
+                    div().text_color(c.muted).child("No omp profiles"),
+                    vec![description(
+                        c,
+                        "omp creates ~/.omp/agent the first time it runs",
+                    )],
+                    div(),
+                )
+                .into_any_element(),
+            );
+        }
         rows.push(
             row(
                 div()
@@ -1874,6 +2220,13 @@ impl SettingsWindow {
                         .and_then(|env| env.pi().ok().map(Path::to_owned)),
                     "found through your login shell",
                 ),
+                tool(
+                    "omp",
+                    shell
+                        .as_ref()
+                        .and_then(|env| env.omp().ok().map(Path::to_owned)),
+                    "found through your login shell",
+                ),
             ])
             .into_any_element(),
             group_title(c, "pi profiles")
@@ -1891,6 +2244,23 @@ impl SettingsWindow {
                  reports for it. A handoff keeps the profile its session file is stored in; \
                  others use the directory's pi profile setting, else {default_profile}. \
                  Draftmux never writes pi's files."
+            ))
+            .into_any_element(),
+            group_title(c, "omp profiles")
+                .child(
+                    div()
+                        .ml_auto()
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(c.faint)
+                        .child("found in ~/.omp"),
+                )
+                .into_any_element(),
+            group(c, omp_rows).into_any_element(),
+            note(c, format!(
+                "Defaults are what omp config list reports for each profile; models are what \
+                 omp models lists. An omp session continues in the profile it is stored in; \
+                 other drafts on omp use the directory's omp profile setting, else \
+                 {default_omp_profile}. Draftmux never writes omp's files."
             ))
             .into_any_element(),
         ];
@@ -2013,8 +2383,8 @@ impl SettingsWindow {
             note(
                 c,
                 "Selecting text in the editor offers Alternatives and your actions. Each runs \
-                 as a one-off call on a copy of the draft's conversation, on pi or Claude Code \
-                 as the draft does, without tools and leaving no session behind, with the \
+                 as a one-off call on a copy of the draft's conversation, on pi, omp or Claude \
+                 Code as the draft does, without tools and leaving no session behind, with the \
                  draft's selection model. For anything else, ask in the chat: the selection \
                  is attached to your next message.",
             )

@@ -1140,7 +1140,7 @@ impl Chrome {
                 self.selection
                     .update(cx, |selection, _| selection.refresh_draft(draft));
             }
-            ChatEvent::SwitchAgent { id } => self.switch_agent(id, cx),
+            ChatEvent::SwitchAgent { id, to } => self.switch_agent(id, *to, cx),
             ChatEvent::Running { id, running } => {
                 self.session.agent_running(id, *running);
                 if self.session.drafts().current_id() != Some(id.as_str()) {
@@ -1153,9 +1153,9 @@ impl Chrome {
     }
 
     /// Moves draft `id`, which continues no session, to a new, empty
-    /// session on the other agent, with the settings for its directory, and
+    /// session on agent `kind`, with the settings for its directory, and
     /// restarts its chat there.
-    fn switch_agent(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn switch_agent(&mut self, id: &str, kind: edit::AgentKind, cx: &mut Context<Self>) {
         let Some(draft) = self
             .session
             .drafts()
@@ -1164,13 +1164,6 @@ impl Chrome {
             .cloned()
         else {
             return;
-        };
-        // An omp draft moves to Claude Code, as a pi draft does.
-        let kind = match draft.meta.backend {
-            draftmux_storage::Backend::Claude(_) => edit::AgentKind::Pi,
-            draftmux_storage::Backend::Pi(_) | draftmux_storage::Backend::Omp(_) => {
-                edit::AgentKind::Claude
-            }
         };
         let Some(home) = std::env::home_dir() else {
             self.show_error("Couldn't switch agents: no home directory", cx);

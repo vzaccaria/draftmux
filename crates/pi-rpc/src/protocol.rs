@@ -72,10 +72,13 @@ pub enum ThinkingLevel {
     High,
     Xhigh,
     Max,
+    /// omp only: omp picks a level for each prompt. Not in
+    /// [`ThinkingLevel::ALL`], since pi has no such level.
+    Auto,
 }
 
 impl ThinkingLevel {
-    /// Every level, lowest first.
+    /// Every level pi has, lowest first.
     pub const ALL: [ThinkingLevel; 7] = [
         ThinkingLevel::Off,
         ThinkingLevel::Minimal,
@@ -96,12 +99,16 @@ impl ThinkingLevel {
             ThinkingLevel::High => "high",
             ThinkingLevel::Xhigh => "xhigh",
             ThinkingLevel::Max => "max",
+            ThinkingLevel::Auto => "auto",
         }
     }
 
-    /// The level pi writes as `name`.
+    /// The level pi or omp writes as `name`.
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|level| level.as_str() == name)
+        Self::ALL
+            .into_iter()
+            .chain([ThinkingLevel::Auto])
+            .find(|level| level.as_str() == name)
     }
 }
 

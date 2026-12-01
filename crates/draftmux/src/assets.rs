@@ -6,6 +6,8 @@ use gpui::{AssetSource, Result, SharedString};
 
 pub const APP_ICON: &str = "app-icon.png";
 pub const PI_ICON: &str = "icons/pi.svg";
+/// pi's mark in a ring, for oh-my-pi.
+pub const OMP_ICON: &str = "icons/omp.svg";
 pub const CLAUDE_CODE_ICON: &str = "icons/claude-code.svg";
 pub const ARCHIVE_ICON: &str = "icons/archive.svg";
 pub const PREVIEW_ICON: &str = "icons/preview.svg";
@@ -49,6 +51,7 @@ pub const ALERT_CAUTION_ICON: &str = "icons/alert-caution.svg";
 const ASSETS: &[(&str, &[u8])] = &[
     (APP_ICON, include_bytes!("../../../macos/app-icon.png")),
     (PI_ICON, include_bytes!("../assets/icons/pi.svg")),
+    (OMP_ICON, include_bytes!("../assets/icons/omp.svg")),
     (
         CLAUDE_CODE_ICON,
         include_bytes!("../assets/icons/claude-code.svg"),

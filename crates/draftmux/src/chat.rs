@@ -2,7 +2,7 @@
 //! on gpui's `list()` with tool calls as compact rows, and the composer.
 //!
 //! Each draft gets its own [`Agent`], for the backend its descriptor names
-//! (pi or Claude Code), started when the draft is selected and stopped once
+//! (pi, omp or Claude Code), started when the draft is selected and stopped once
 //! it is idle or left. The chat reports to its owner
 //! through [`ChatEvent`]: the owner saves the draft before a prompt, reloads
 //! it after the agent writes it, and locks the editor while the agent runs.
@@ -45,14 +45,16 @@ use gpui::{
 use shell_env::ShellEnv;
 
 use crate::assets::{
-    CHEVRON_ICON, CLAUDE_CODE_ICON, CLOSE_ICON, PI_ICON, QUOTE_ICON, SEND_ICON, SPINNER_ARC_ICON,
-    SPINNER_TRACK_ICON, STOP_ICON, TOOL_BASH_ICON, TOOL_EDIT_ICON, TOOL_OTHER_ICON, TOOL_READ_ICON,
-    TOOL_WRITE_ICON,
+    CHEVRON_ICON, CLAUDE_CODE_ICON, CLOSE_ICON, OMP_ICON, PI_ICON, QUOTE_ICON, SEND_ICON,
+    SPINNER_ARC_ICON, SPINNER_TRACK_ICON, STOP_ICON, TOOL_BASH_ICON, TOOL_EDIT_ICON,
+    TOOL_OTHER_ICON, TOOL_READ_ICON, TOOL_WRITE_ICON,
 };
 use crate::bounce::{Bounce, ListBounce};
 use crate::chat_model::{self, ChatModel};
 use crate::chrome::shadow;
+use crate::edit::AgentKind;
 use crate::edit_changes::{self, EditChange, EditHunk};
+use crate::menu::{MenuItem, menu_panel};
 use crate::markup_view::{self, MarkupStyle, SelectBody};
 use crate::profiles::ProfileCatalog;
 use crate::scrollbar::{ScrollbarState, Source, scrollbar};
@@ -135,9 +137,9 @@ pub enum ChatEvent {
     /// keep. Record it in the draft's `meta.json`.
     Recorded { id: String, record: Record },
     /// The user asked to move draft `id`, which continues no session, to a
-    /// new session on the other agent. Record it, then pass the draft to
+    /// new session on agent `to`. Record it, then pass the draft to
     /// [`Chat::restart`].
-    SwitchAgent { id: String },
+    SwitchAgent { id: String, to: AgentKind },
 }
 
 impl EventEmitter<ChatEvent> for Chat {}
@@ -174,6 +176,8 @@ pub struct Chat {
     edit_hunks: RefCell<HashMap<String, Rc<Vec<EditHunk>>>>,
     /// The context chip's popover is open.
     context_open: bool,
+    /// The menu of agents the draft can move to is open.
+    agent_menu: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -232,9 +236,21 @@ impl Session {
         matches!(self.draft.meta.backend, Backend::Claude(_))
     }
 
+    fn kind(&self) -> AgentKind {
+        match self.draft.meta.backend {
+            Backend::Pi(_) => AgentKind::Pi,
+            Backend::Omp(_) => AgentKind::Omp,
+            Backend::Claude(_) => AgentKind::Claude,
+        }
+    }
+
     /// The agent's name in the chat's own text.
     fn agent_name(&self) -> &'static str {
-        if self.claude() { "Claude" } else { "pi" }
+        match self.kind() {
+            AgentKind::Pi => "pi",
+            AgentKind::Omp => "omp",
+            AgentKind::Claude => "Claude",
+        }
     }
 
     /// Whether the agent is still starting or the earlier conversation is
@@ -319,6 +335,7 @@ impl Chat {
             style_zoom: theme::get(cx).zoom,
             edit_hunks: RefCell::default(),
             context_open: false,
+            agent_menu: false,
         }
     }
 
@@ -407,30 +424,29 @@ impl Chat {
         }
     }
 
-    /// Asks the owner to move the selected draft to the other agent,
-    /// confirming first when that leaves a conversation behind.
-    fn switch_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks the owner to move the selected draft to agent `to`, confirming
+    /// first when that leaves a conversation behind.
+    fn switch_agent(&mut self, to: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_menu = false;
+        cx.notify();
         let Some(session) = self.session() else {
             return;
         };
-        if session.transcript.busy {
+        if session.transcript.busy || session.kind() == to {
             return;
         }
         let id = session.draft.id.clone();
         if session.transcript.items.is_empty() {
-            cx.emit(ChatEvent::SwitchAgent { id });
+            cx.emit(ChatEvent::SwitchAgent { id, to });
             return;
         }
-        let (from, to) = if session.claude() {
-            ("Claude Code", "pi")
-        } else {
-            ("pi", "Claude Code")
-        };
+        let from = agent_title(session.kind());
+        let to_title = agent_title(to);
         let answer = window.prompt(
             gpui::PromptLevel::Info,
-            &format!("Switch this draft to {to}?"),
+            &format!("Switch this draft to {to_title}?"),
             Some(&format!(
-                "{to} starts a new conversation; this one with {from} isn't carried over. \
+                "{to_title} starts a new conversation; this one with {from} isn't carried over. \
                  The draft's text stays as it is."
             )),
             &["Cancel", "Switch"],
@@ -438,11 +454,37 @@ impl Chat {
         );
         cx.spawn(async move |this, cx| {
             if answer.await.ok() == Some(1) {
-                this.update(cx, |_, cx| cx.emit(ChatEvent::SwitchAgent { id }))
+                this.update(cx, |_, cx| cx.emit(ChatEvent::SwitchAgent { id, to }))
                     .ok();
             }
         })
         .detach();
+    }
+
+    /// The agents the selected draft can move to, for the agent menu.
+    fn agent_menu_items(&self) -> Vec<MenuItem<AgentKind>> {
+        let current = self.session().map(Session::kind);
+        let mut items = vec![MenuItem {
+            label: "Switch to".into(),
+            checked: false,
+            enabled: false,
+            action: None,
+            detail: None,
+            heading: true,
+        }];
+        items.extend(
+            [AgentKind::Pi, AgentKind::Omp, AgentKind::Claude]
+                .into_iter()
+                .map(|kind| MenuItem {
+                    label: agent_title(kind).into(),
+                    checked: current == Some(kind),
+                    enabled: current != Some(kind),
+                    action: Some(kind),
+                    detail: None,
+                    heading: false,
+                }),
+        );
+        items
     }
 
     /// Shows `draft`'s conversation and starts its pi; `None` shows nothing.
@@ -627,12 +669,8 @@ impl Chat {
                     profile_name: profile_name.into(),
                 }
             }
-            // omp speaks pi's protocol, so its chat is pi's.
-            Backend::Omp(omp) => chat_model::Backend::Pi {
-                profile_name: match &omp.profile {
-                    Some(name) => format!("omp {name}").into(),
-                    None => "omp".into(),
-                },
+            Backend::Omp(omp) => chat_model::Backend::Omp {
+                profile_name: crate::profiles::omp_profile_name(omp.profile.as_deref()).into(),
             },
             Backend::Claude(_) => chat_model::Backend::Claude,
         };
@@ -1481,25 +1519,38 @@ impl Chat {
     }
 
     fn header(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let claude = self.session().is_some_and(Session::claude);
-        // A draft that continues no session can move to the other agent.
+        let kind = self.session().map_or(AgentKind::Pi, Session::kind);
+        // A draft that continues no session can move to another agent.
         let switchable = self
             .session()
             .is_some_and(|session| session.draft.meta.source.is_none());
         let busy = self.busy();
-        let detail = if claude {
-            Some((
+        let menu_open = switchable && !busy && self.agent_menu;
+        let home = std::env::home_dir();
+        let detail = match kind {
+            AgentKind::Claude => Some((
                 "No project settings".to_owned(),
                 "Claude Code runs this draft without project settings, CLAUDE.md, hooks or MCP \
                  servers, and may edit only the draft."
                     .to_owned(),
-            ))
-        } else {
-            self.session().and_then(|session| {
+            )),
+            AgentKind::Pi => self.session().and_then(|session| {
                 let dir = &session.draft.meta.pi()?.agent_dir;
-                profile_label(dir, std::env::home_dir().as_deref())
-                    .map(|label| (label, dir.display().to_string()))
-            })
+                profile_label(dir, home.as_deref()).map(|label| (label, dir.display().to_string()))
+            }),
+            AgentKind::Omp => self.session().and_then(|session| {
+                let omp = session.draft.meta.omp()?;
+                omp_profile_label(&omp.agent_dir, omp.profile.as_deref(), home.as_deref())
+                    .map(|label| (label, omp.agent_dir.display().to_string()))
+            }),
+        };
+        let (icon, icon_size) = match kind {
+            // The starburst's thin rays need a little more room than the pi
+            // mark's solid blocks to look the same size; the ring around
+            // omp's mark needs a little more still.
+            AgentKind::Claude => (CLAUDE_CODE_ICON, 14.),
+            AgentKind::Pi => (PI_ICON, 12.),
+            AgentKind::Omp => (OMP_ICON, 14.),
         };
         div()
             .h(px(32.))
@@ -1514,18 +1565,15 @@ impl Chat {
             .child(
                 div()
                     .id("agent")
+                    .relative()
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(7.))
                     .child(
                         svg()
-                            .path(if claude { CLAUDE_CODE_ICON } else { PI_ICON })
-                            // The starburst's thin rays need a little more
-                            // room than the pi mark's solid blocks to look
-                            // the same size.
-                            .when(claude, |icon| icon.size(px(14.)))
-                            .when(!claude, |icon| icon.size(px(12.)))
+                            .path(icon)
+                            .size(px(icon_size))
                             .flex_none()
                             .text_color(palette.muted),
                     )
@@ -1534,7 +1582,7 @@ impl Chat {
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.muted)
-                            .child(if claude { "Claude Code" } else { "Pi" }),
+                            .child(agent_title(kind)),
                     )
                     .when(switchable, |agent| {
                         agent
@@ -1543,21 +1591,66 @@ impl Chat {
                             .px(px(4.))
                             .h(px(22.))
                             .rounded(px(5.))
-                            .tooltip(crate::tooltip::text(if busy {
-                                "Can't switch agents while the agent is working"
-                            } else if claude {
-                                "Switch to Pi"
-                            } else {
-                                "Switch to Claude Code"
-                            }))
+                            .when(!menu_open, |agent| {
+                                agent.tooltip(crate::tooltip::text(if busy {
+                                    "Can't switch agents while the agent is working"
+                                } else {
+                                    "Switch this draft to another agent"
+                                }))
+                            })
                             .when(!busy, |agent| {
                                 agent
+                                    .child(
+                                        svg()
+                                            .path(CHEVRON_ICON)
+                                            .size(px(8.))
+                                            .ml(px(-3.))
+                                            .text_color(palette.muted)
+                                            .with_transformation(Transformation::rotate(
+                                                percentage(0.25),
+                                            )),
+                                    )
                                     .hover(|style| style.bg(palette.hover))
+                                    .when(menu_open, |agent| agent.bg(palette.hover))
                                     .active(|style| style.opacity(0.8))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.switch_agent(window, cx)
-                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.agent_menu = !this.agent_menu;
+                                            cx.notify();
+                                        }),
+                                    )
                             })
+                    })
+                    .when(menu_open, |agent| {
+                        let pick = cx.entity().downgrade();
+                        let dismiss = cx.entity().downgrade();
+                        agent.child(
+                            div().absolute().top_full().left_0().mt_1().child(deferred(
+                                anchored()
+                                    .anchor(Anchor::TopLeft)
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(menu_panel(
+                                        palette,
+                                        &self.agent_menu_items(),
+                                        move |to, window, cx| {
+                                            pick.update(cx, |this, cx| {
+                                                this.switch_agent(to, window, cx)
+                                            })
+                                            .ok();
+                                        },
+                                        move |_, cx| {
+                                            dismiss
+                                                .update(cx, |this, cx| {
+                                                    this.agent_menu = false;
+                                                    cx.notify();
+                                                })
+                                                .ok();
+                                        },
+                                    )),
+                            )),
+                        )
                     }),
             )
             .child(div().flex_1())
@@ -1824,7 +1917,10 @@ impl Chat {
                     .min_w_0()
                     .truncate()
                     .text_color(palette.faint)
-                    .when(!single, |hint| hint.child("pi edits each one")),
+                    .when(!single, |hint| {
+                        let agent = self.session().map_or("pi", Session::agent_name);
+                        hint.child(format!("{agent} edits each one"))
+                    }),
             )
             .child(
                 div()
@@ -2868,6 +2964,32 @@ fn target_syntax(draft: &Draft) -> impl Fn() -> Option<String> + std::marker::Se
     }
 }
 
+/// The agent's name as the header and the agent menu show it.
+fn agent_title(kind: AgentKind) -> &'static str {
+    match kind {
+        AgentKind::Pi => "Pi",
+        AgentKind::Omp => "omp",
+        AgentKind::Claude => "Claude Code",
+    }
+}
+
+/// What the header says about an omp draft's profile: a named profile's
+/// name, a folder outside omp's profiles as a path, nothing for omp's
+/// default profile.
+fn omp_profile_label(
+    dir: &std::path::Path,
+    name: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> Option<String> {
+    if let Some(name) = name {
+        return Some(format!("{name} profile"));
+    }
+    if home.is_some_and(|home| dir == home.join(".omp/agent")) {
+        return None;
+    }
+    Some(crate::drafts::tilde(dir, home))
+}
+
 /// Show custom agent directories; the standard Pi directory needs no label.
 fn profile_label(dir: &std::path::Path, home: Option<&std::path::Path>) -> Option<String> {
     if dir.as_os_str().is_empty() || home.is_some_and(|home| dir == home.join(".pi/agent")) {
@@ -2913,6 +3035,25 @@ mod tests {
             Some("/home/user/.pi/agent".into())
         );
         assert_eq!(profile_label(Path::new(""), home), None);
+    }
+
+    #[test]
+    fn header_names_omp_profiles_but_not_the_default() {
+        use std::path::Path;
+        let home = Some(Path::new("/home/user"));
+        let work = Path::new("/home/user/.omp/profiles/work/agent");
+        assert_eq!(
+            omp_profile_label(work, Some("work"), home),
+            Some("work profile".into())
+        );
+        assert_eq!(
+            omp_profile_label(Path::new("/home/user/.omp/agent"), None, home),
+            None
+        );
+        assert_eq!(
+            omp_profile_label(Path::new("/other/agent"), None, home),
+            Some("/other/agent".into())
+        );
     }
 
     #[test]

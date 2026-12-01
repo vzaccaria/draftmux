@@ -1,14 +1,15 @@
 //! The sample draft: a normal draft that explains the app, created on the
 //! first launch and on request from the empty drafts list. It has no source
-//! session, so its pi session starts empty.
+//! session, so its session starts empty: on omp when the settings choose
+//! omp, else on pi.
 
 use std::path::Path;
 
 use anyhow::Result;
-use draftmux_settings::Settings;
-use draftmux_storage::{Backend, Draft, NewDraft, PiSession, Store, Target};
+use draftmux_settings::{DraftBackend, Settings};
+use draftmux_storage::{Backend, Draft, NewDraft, Store, Target};
 
-use crate::{open, source};
+use crate::edit::{self, AgentKind};
 
 pub const TITLE: &str = "Welcome to Draftmux";
 
@@ -22,7 +23,7 @@ This is a sample draft. Real drafts arrive from your coding agent: run `/draftmu
 - Edit this text; the preview on the right follows as you type
 - Switch the target to Slack, Rich text or Plain text above the preview
 - Select a sentence for quick rewrites
-- Ask pi on the right to *make it shorter*
+- Ask the agent on the right to *make it shorter*
 
 ### When you're done
 
@@ -43,22 +44,20 @@ pub fn first_launch(store: &Store) -> bool {
 /// from there would get, and records that the sample was created.
 pub fn create(store: &Store, settings: &Settings, home: &Path) -> Result<Draft> {
     let resolved = settings.resolve(home, home);
-    let pi_agent_dir = source::settings_profile(resolved.profile.value.as_deref(), home);
-    // Without an override the session names no model and pi uses the
-    // profile's default.
-    let model = match resolved.model_override() {
-        Some(model) => open::model_selection(model),
-        None => claude_convert::ModelSelection::default(),
+    let kind = match resolved.backend.value {
+        DraftBackend::Omp => AgentKind::Omp,
+        DraftBackend::Pi | DraftBackend::SameAsSource => AgentKind::Pi,
     };
     let new = NewDraft {
         target: Target::Github,
         title: TITLE.to_owned(),
         source: None,
         cwd: home.to_owned(),
-        backend: Backend::pi(pi_agent_dir.clone()),
+        // Replaced by the session's.
+        backend: Backend::pi(home),
         note: None,
         summary: None,
-        settings: resolved.draft_settings(),
+        settings: edit::session_settings(kind, &resolved),
         text: TEXT.to_owned(),
         file: None,
     };
@@ -74,4 +73,27 @@ pub fn create(store: &Store, settings: &Settings, home: &Path) -> Result<Draft> 
         eprintln!("draftmux: recording the sample draft: {err:#}");
     }
     Ok(draft)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_on_omp_when_settings_choose_omp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let profile = home.join(".omp/agent");
+        std::fs::create_dir_all(&profile).unwrap();
+        let store = Store::new(tmp.path().join("drafts"));
+        let mut settings = Settings::default();
+        settings.defaults.backend = Some(DraftBackend::Omp);
+
+        let draft = create(&store, &settings, &home).unwrap();
+        let omp = draft.meta.omp().expect("not on omp");
+        assert_eq!(omp.agent_dir, profile);
+        assert_eq!(omp.profile, None);
+        assert!(omp.session_file.as_ref().unwrap().is_file());
+        assert!(draft.meta.is_sample());
+    }
 }

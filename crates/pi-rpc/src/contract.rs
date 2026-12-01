@@ -10,7 +10,8 @@ use futures::{FutureExt, StreamExt, future};
 use serde_json::Value;
 
 use crate::{
-    Agent, AgentEvent, AssistantDelta, Disposition, Error, Event, LaunchSpec, State, ThinkingLevel,
+    Agent, AgentEvent, AssistantDelta, Disposition, Error, Event, Flavor, LaunchSpec, State,
+    ThinkingLevel,
 };
 
 /// The extension's hidden context message, added after each Draftmux prompt
@@ -19,7 +20,11 @@ use crate::{
 const CONTEXT_TYPE: &str = "draftmux-context";
 
 /// A draft's pi [`Agent`] as a [`contract::Agent`].
-pub struct PiAgent(Agent);
+pub struct PiAgent {
+    agent: Agent,
+    /// omp, which also takes the thinking level `auto`.
+    omp: bool,
+}
 
 impl PiAgent {
     /// Like [`Agent::new`], with the events read into the contract's.
@@ -28,11 +33,12 @@ impl PiAgent {
         idle_timeout: Duration,
         request_timeout: Duration,
     ) -> (Self, contract::Events) {
+        let omp = matches!(spec.flavor, Flavor::Omp { .. });
         let (agent, events) = Agent::new(spec, idle_timeout, request_timeout);
         let events = events
             .flat_map(|event| futures::stream::iter(events_from(event)))
             .boxed();
-        (Self(agent), events)
+        (Self { agent, omp }, events)
     }
 }
 
@@ -45,18 +51,18 @@ impl contract::Agent for PiAgent {
     }
 
     fn focus(&self) -> Result<(), contract::Error> {
-        self.0.focus().map_err(error)
+        self.agent.focus().map_err(error)
     }
 
     fn blur(&self) {
-        self.0.blur();
+        self.agent.blur();
     }
 
     fn prompt(
         &self,
         text: String,
     ) -> future::BoxFuture<'static, Result<contract::Prompted, contract::Error>> {
-        self.0
+        self.agent
             .prompt(text)
             .map(|reply| {
                 reply.map_err(error).map(|disposition| match disposition {
@@ -68,11 +74,11 @@ impl contract::Agent for PiAgent {
     }
 
     fn abort(&self) -> future::BoxFuture<'static, Result<(), contract::Error>> {
-        self.0.abort().map(|reply| reply.map_err(error)).boxed()
+        self.agent.abort().map(|reply| reply.map_err(error)).boxed()
     }
 
     fn history(&self) -> future::BoxFuture<'static, Result<contract::History, contract::Error>> {
-        self.0
+        self.agent
             .get_messages()
             .map(|messages| messages.map(|messages| history(&messages)).map_err(error))
             .boxed()
@@ -81,7 +87,7 @@ impl contract::Agent for PiAgent {
     fn available_models(
         &self,
     ) -> future::BoxFuture<'static, Result<Vec<contract::Model>, contract::Error>> {
-        self.0
+        self.agent
             .get_available_models()
             .map(|models| {
                 models
@@ -95,18 +101,28 @@ impl contract::Agent for PiAgent {
         &self,
         model: contract::Model,
     ) -> future::BoxFuture<'static, Result<contract::State, contract::Error>> {
-        self.0
+        self.agent
             .switch_model(model.provider, model.id)
             .map(|state| state.map(state_from).map_err(error))
             .boxed()
     }
 
+    /// pi's levels for the model; omp's also start with `auto`, which omp
+    /// accepts but doesn't list, unless the model doesn't think.
     fn thinking_levels(&self) -> future::BoxFuture<'static, Result<Vec<String>, contract::Error>> {
-        self.0
+        let omp = self.omp;
+        self.agent
             .get_available_thinking_levels()
-            .map(|levels| {
+            .map(move |levels| {
                 levels
-                    .map(|levels| levels.iter().map(|l| l.as_str().to_owned()).collect())
+                    .map(|levels| {
+                        let auto = (omp && levels.iter().any(|&l| l != ThinkingLevel::Off))
+                            .then_some(ThinkingLevel::Auto);
+                        auto.into_iter()
+                            .chain(levels.into_iter().filter(|&l| l != ThinkingLevel::Auto))
+                            .map(|l| l.as_str().to_owned())
+                            .collect()
+                    })
                     .map_err(error)
             })
             .boxed()
@@ -116,14 +132,18 @@ impl contract::Agent for PiAgent {
         &self,
         level: Option<String>,
     ) -> future::BoxFuture<'static, Result<contract::State, contract::Error>> {
-        let Some(level) = level.as_deref().and_then(ThinkingLevel::parse) else {
+        let Some(level) = level
+            .as_deref()
+            .and_then(ThinkingLevel::parse)
+            .filter(|&level| self.omp || level != ThinkingLevel::Auto)
+        else {
             return future::ready(Err(contract::Error {
                 kind: contract::ErrorKind::Other,
                 message: format!("pi has no thinking level {level:?}"),
             }))
             .boxed();
         };
-        self.0
+        self.agent
             .change_thinking_level(level)
             .map(|state| state.map(state_from).map_err(error))
             .boxed()
@@ -133,7 +153,7 @@ impl contract::Agent for PiAgent {
         &self,
         instructions: String,
     ) -> future::BoxFuture<'static, Result<(), contract::Error>> {
-        self.0
+        self.agent
             .compact(instructions)
             .map(|reply| reply.map_err(error))
             .boxed()
@@ -150,10 +170,20 @@ fn error(error: Error) -> contract::Error {
     }
 }
 
+/// The state as the chat shows it: for omp set to `auto`, `auto` rather
+/// than the level omp picked, so the menu shows the setting.
 fn state_from(state: State) -> contract::State {
+    let auto = state.configured_thinking_level.as_deref() == Some("auto");
     contract::State {
         model: state.model.map(model_from),
-        thinking: state.thinking_level.map(|level| level.as_str().to_owned()),
+        thinking: state.thinking_level.map(|level| {
+            match auto {
+                true => ThinkingLevel::Auto,
+                false => level,
+            }
+            .as_str()
+            .to_owned()
+        }),
         running: None,
     }
 }
@@ -434,6 +464,33 @@ mod tests {
 
     use super::*;
     use crate::protocol::{Incoming, parse_line};
+
+    #[test]
+    fn omp_set_to_auto_shows_auto() {
+        let state = |thinking: Option<ThinkingLevel>, configured: Option<&str>| {
+            state_from(State {
+                model: None,
+                thinking_level: thinking,
+                configured_thinking_level: configured.map(str::to_owned),
+                is_streaming: false,
+                session_file: None,
+            })
+            .thinking
+        };
+        assert_eq!(
+            state(Some(ThinkingLevel::Low), Some("auto")).as_deref(),
+            Some("auto")
+        );
+        // omp clamps a configured level to the model's: the resolved one
+        // shows.
+        assert_eq!(
+            state(Some(ThinkingLevel::High), Some("max")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(state(Some(ThinkingLevel::Medium), None).as_deref(), Some("medium"));
+        // A model that doesn't think has no level, whatever was asked.
+        assert_eq!(state(None, Some("auto")), None);
+    }
 
     /// The chat's path display (`chat::display_path`), so snapshots show
     /// targets as the chat does.

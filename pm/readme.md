@@ -35,6 +35,6 @@ toolchain pinned in `rust-toolchain.toml`.
 - Follow `AGENTS.md` validation rules: no workspace-wide builds/tests.
 - Hooks: `just install-hooks`; pre-commit needs `git-format-staged` and
   formats staged Rust (never run `cargo fmt` by hand).
-- Do not push `v*` tags: `release.yml` would try to sign/notarize without
-  credentials. Release policy for the fork not defined yet.
+- Releases: `pm/release-policy.md` (tags `vz-v*`, local install only). Until
+  `dmx-eru.1` lands, `release.yml` (`v*`) would also fire on `vz-v*` tags.
 - `bd` DB syncs to `origin` via Dolt remote; `.beads/` is git-excluded.

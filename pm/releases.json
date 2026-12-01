@@ -1,0 +1,34 @@
+{
+  "target": "Draftmux",
+  "tag_prefix": "vz-v",
+  "releases": [
+    {
+      "version": "1.0.0-rc.1",
+      "stage": "rc",
+      "line": "main",
+      "gate": {
+        "description": "Scoped tests of touched crates, clippy clean, real-agent smoke: omp chat/fork/selection and pi chat not regressed",
+        "commands": [
+          "cargo test -j 2 -p <touched crate> [--lib | --test <name>]",
+          "just clippy",
+          "cargo test -j 2 -p draftmux-pi-rpc --test smoke -- --ignored"
+        ],
+        "runs_on": "local"
+      }
+    },
+    {
+      "version": "1.0.0",
+      "stage": "final",
+      "line": "main",
+      "gate": {
+        "description": "rc gate on the final commit and no open bug beads for the release",
+        "commands": [
+          "cargo test -j 2 -p <touched crate> [--lib | --test <name>]",
+          "just clippy",
+          "bd list --status=open --label release:1.0.0 --type bug"
+        ],
+        "runs_on": "local"
+      }
+    }
+  ]
+}

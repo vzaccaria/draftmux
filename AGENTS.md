@@ -39,3 +39,5 @@ explicitly asked:
   skill. Commit locally; publish (`bd dolt push`, `git push`) only via
   `pm sync` or when asked.
 - Target platform is macOS only; ignore Linux/Windows scripts and recipes.
+- Releases follow `pm/release-policy.md`: tags `vz-v*` only, never `v*`;
+  no bead IDs in commit messages (at most a `Refs:` trailer).

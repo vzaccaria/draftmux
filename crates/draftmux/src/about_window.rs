@@ -91,11 +91,11 @@ impl Render for AboutWindow {
                 div().flex().gap(px(16.)).mt(px(6.)).children(
                     [
                         ("website", "Website", "https://draftmux.raine.dev/"),
-                        ("github", "GitHub", "https://github.com/raine/draftmux"),
+                        ("github", "GitHub", "https://github.com/vzaccaria/draftmux"),
                         (
                             "license",
                             "MIT License",
-                            "https://github.com/raine/draftmux/blob/main/LICENSE",
+                            "https://github.com/vzaccaria/draftmux/blob/main/LICENSE",
                         ),
                     ]
                     .map(|(id, label, url)| {

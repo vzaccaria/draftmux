@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::{CURRENT_VERSION, Release};
 
-const LATEST_RELEASE: &str = "https://api.github.com/repos/raine/draftmux/releases/latest";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/vzaccaria/draftmux/releases/latest";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(not(windows))]
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -149,7 +149,7 @@ mod tests {
     fn github_release(tag: &str, assets: &[&str]) -> GithubRelease {
         GithubRelease {
             tag_name: tag.into(),
-            html_url: format!("https://github.com/raine/draftmux/releases/tag/{tag}"),
+            html_url: format!("https://github.com/vzaccaria/draftmux/releases/tag/{tag}"),
             assets: assets
                 .iter()
                 .map(|name| GithubAsset {

@@ -10,7 +10,7 @@ use super::release;
 
 /// `CHANGELOG.md` at a release tag.
 fn changelog_url(version: &Version) -> String {
-    format!("https://raw.githubusercontent.com/raine/draftmux/v{version}/CHANGELOG.md")
+    format!("https://raw.githubusercontent.com/vzaccaria/draftmux/v{version}/CHANGELOG.md")
 }
 
 /// The notes for updating from `installed` to `offered`, as Markdown;

@@ -7,7 +7,8 @@ name: Release
 # without publishing anything.
 on:
   push:
-    tags: ['v*']
+    # Fork releases (vz-v*) are local-only; see pm/release-policy.md.
+    tags: ['v*', '!vz-v*']
   workflow_dispatch:
 
 concurrency:

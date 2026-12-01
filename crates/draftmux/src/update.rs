@@ -1,5 +1,5 @@
 //! Automatic updates of a released Draftmux from the GitHub releases of
-//! raine/draftmux. A Developer ID signed `Draftmux.app`, or a Linux app tree
+//! vzaccaria/draftmux. A Developer ID signed `Draftmux.app`, or a Linux app tree
 //! from a release tarball, checks for a newer release when it starts and
 //! then once a day, installs it in the background by swapping the app in
 //! place and offers to restart into it. A Homebrew cask install updates
@@ -25,7 +25,7 @@ use install::Installation;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `CFBundleIdentifier` in macos/Info.plist.
-const BUNDLE_ID: &str = "fi.zendit.Draftmux";
+const BUNDLE_ID: &str = "it.vzaccaria.Draftmux";
 /// Disables automatic checks when set to `1`, `true` or `yes`.
 const NO_CHECK_VAR: &str = "DRAFTMUX_NO_UPDATE_CHECK";
 /// How long after launch the first automatic check waits, and how often a
@@ -334,7 +334,7 @@ fn dev_offer() -> Option<Status> {
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|changelog| notes::select(&changelog, &installed, &version));
     let release = Release {
-        page: format!("https://github.com/raine/draftmux/releases/tag/v{version}"),
+        page: format!("https://github.com/vzaccaria/draftmux/releases/tag/v{version}"),
         archive_url: String::new(),
         checksum_url: String::new(),
         notes,

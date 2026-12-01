@@ -121,7 +121,7 @@ mod tests {
     use super::*;
 
     const RELEASE_DETAILS: &str = "Executable=/Applications/Draftmux.app/Contents/MacOS/draftmux
-Identifier=fi.zendit.Draftmux
+Identifier=it.vzaccaria.Draftmux
 Format=app bundle with Mach-O thin (arm64)
 Authority=Developer ID Application: Example Person (ABCDE12345)
 Authority=Developer ID Certification Authority
@@ -139,9 +139,9 @@ TeamIdentifier=ABCDE12345
 
     #[test]
     fn development_and_foreign_builds_have_no_team() {
-        let adhoc = "Identifier=fi.zendit.Draftmux\nSignature=adhoc\nTeamIdentifier=not set\n";
+        let adhoc = "Identifier=it.vzaccaria.Draftmux\nSignature=adhoc\nTeamIdentifier=not set\n";
         assert_eq!(parse_signing_team(adhoc), None);
-        let other = RELEASE_DETAILS.replace("fi.zendit.Draftmux", "com.example.Other");
+        let other = RELEASE_DETAILS.replace("it.vzaccaria.Draftmux", "com.example.Other");
         assert_eq!(parse_signing_team(&other), None);
         assert_eq!(parse_signing_team(""), None);
     }

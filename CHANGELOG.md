@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New: Hand off drafts from [oh-my-pi](https://github.com/can1357/oh-my-pi)
+  (`omp`) sessions. The draft continues on omp, in the omp profile the session
+  came from, and `draftmux skill install` makes the skill available to omp.
+
 ## v0.8.0 (2026-11-27)
 
 - New: Find text in a draft with `⌘F`. Matches are highlighted as you type; `↩`

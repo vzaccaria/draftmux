@@ -97,22 +97,23 @@ profile.
 
 ### Agents
 
-Drafts are written by [pi](https://github.com/earendil-works/pi) or Claude Code
-2.1.293 or later.
+Drafts are written by [pi](https://github.com/earendil-works/pi),
+[oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`) or Claude Code 2.1.293
+or later.
 
 Editing, previews, copying and Markdown formatting of GitHub and rich-text
-drafts work without either.
+drafts work without any of them.
 
 ## Quick start
 
-1. Install the agent skill for Claude Code and pi:
+1. Install the agent skill for Claude Code, pi and omp:
 
    ```sh
    draftmux skill install
    ```
 
 2. In an agent session, hand the message off: `/draftmux PR description` in
-   Claude Code, or `/skill:draftmux PR description` in pi.
+   Claude Code, or `/skill:draftmux PR description` in pi and omp.
 
 3. Polish the draft in Draftmux.
 
@@ -122,10 +123,10 @@ drafts work without either.
 ## Choosing the agent
 
 A draft runs on the agent of the session it came from: pi sessions continue on
-pi and Claude Code sessions on Claude Code. To draft Claude Code sessions on pi
-instead, converted from the transcript, set Backend to pi in Settings, globally
-or for one directory. For a single draft, ask the skill
-(`/draftmux PR description, on pi`) or pass `--backend pi` or
+pi, omp sessions on omp and Claude Code sessions on Claude Code. To draft
+Claude Code sessions on pi instead, converted from the transcript, set Backend
+to pi in Settings, globally or for one directory. For a single draft, ask the
+skill (`/draftmux PR description, on pi`) or pass `--backend pi` or
 `--backend claude` to `draftmux open`. A draft stays on the agent it was
 created with.
 
@@ -141,6 +142,20 @@ created with.
 - Selection actions run in a throwaway fork of the draft's session with tools
   blocked.
 - The original agent reads the finished draft with `draftmux show`.
+
+## How it works with omp
+
+- omp speaks pi's RPC mode, so an omp draft works like a pi draft: its own omp
+  session, forked from yours, with the bundled extension limiting edits to the
+  draft.
+- omp keeps its own sessions, which pi can't open, so an omp session always
+  continues on omp, in the profile that wrote it: `~/.omp/agent`, or
+  `~/.omp/profiles/<name>/agent` for `omp --profile <name>`. The skill passes
+  `--backend omp --omp-profile <name>` to `draftmux open` for you.
+- `draftmux skill install` doesn't write into `~/.omp`: omp loads skills from
+  `~/.claude/skills` and `~/.agents/skills` in every profile, so it uses
+  Claude Code's skill, or without Claude Code installs one in
+  `~/.agents/skills`, which pi reads too.
 
 ## How it works with Claude Code
 

@@ -9,7 +9,7 @@ use std::os::unix::fs::symlink as link_dir;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use draftmux_pi_profiles::{AddedProfiles, Profile, detect};
+use draftmux_pi_profiles::{AddedProfiles, Profile, detect, detect_omp};
 use draftmux_settings::{Handoff, tilde_path};
 
 /// The instructions the agent follows, printed by `draftmux skill`.
@@ -32,8 +32,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// Install the skill for Claude Code and pi. Never replaces an existing
-    /// skill it didn't install.
+    /// Install the skill for Claude Code, pi and omp. Never replaces an
+    /// existing skill it didn't install.
     Install,
 }
 
@@ -85,10 +85,11 @@ fn install_main() -> Result<u8> {
         .and_then(|dir| AddedProfiles::new(&dir).load())
         .unwrap_or_default();
     let profiles = detect(&home, &added);
+    let omp = !detect_omp(&home).is_empty();
     let claude = claude.is_dir().then_some(claude);
-    if claude.is_none() && profiles.is_empty() {
+    if claude.is_none() && profiles.is_empty() && !omp {
         anyhow::bail!(
-            "found no Claude Code (~/.claude) or pi (~/.pi/agent) config to install into"
+            "found no Claude Code (~/.claude), pi (~/.pi/agent) or omp (~/.omp) config to install into"
         );
     }
 
@@ -96,6 +97,7 @@ fn install_main() -> Result<u8> {
         claude.as_deref(),
         &profiles,
         &home.join(".agents").join("skills"),
+        omp,
     );
     let mut failed = false;
     for Entry {
@@ -115,6 +117,7 @@ fn install_main() -> Result<u8> {
             Outcome::AgentsSkill => {
                 println!("skipped {agent}: every pi profile already loads {path}")
             }
+            Outcome::Loads => println!("{agent} already loads the draftmux skill from {path}"),
             Outcome::Failed(err) => {
                 failed = true;
                 eprintln!("draftmux: installing for {agent} at {path}: {err:#}");
@@ -141,6 +144,8 @@ enum Outcome {
     Taken,
     /// pi skipped because `~/.agents/skills/draftmux` exists.
     AgentsSkill,
+    /// omp skipped because it already reads the skill at the path.
+    Loads,
     Failed(anyhow::Error),
 }
 
@@ -151,8 +156,8 @@ enum Want<'a> {
     Link(&'a Path),
 }
 
-/// Installs the stub into `claude` (Claude Code's config dir, if it exists)
-/// and each pi profile.
+/// Installs the stub into `claude` (Claude Code's config dir, if it exists),
+/// each pi profile and, when `omp` is installed, for omp.
 ///
 /// pi skips a skill whose real path it has already loaded, but warns about
 /// two different files with the same name. So every path install creates
@@ -161,11 +166,28 @@ enum Want<'a> {
 /// Claude Code's skill when there is one. pi reads `agents_skills`
 /// (`~/.agents/skills`) in every profile, so a `draftmux` skill there already
 /// covers pi, and Claude Code links to it instead of getting its own copy.
-fn install(claude: Option<&Path>, profiles: &[Profile], agents_skills: &Path) -> Vec<Entry> {
+///
+/// omp reads both `~/.claude/skills` and `~/.agents/skills` in every
+/// profile, so Claude Code's skill already covers it. Without Claude Code,
+/// omp gets the stub in `agents_skills`, which then covers pi too.
+fn install(
+    claude: Option<&Path>,
+    profiles: &[Profile],
+    agents_skills: &Path,
+    omp: bool,
+) -> Vec<Entry> {
     let mut entries = Vec::new();
     let agents_skill = agents_skills.join(NAME);
-    let agents_link = (!profiles.is_empty() && fs::symlink_metadata(&agents_skill).is_ok())
-        .then_some(agents_skill.as_path());
+    if omp && claude.is_none() {
+        entries.push(Entry {
+            agent: "omp".into(),
+            outcome: place(&agents_skill, Want::Stub),
+            path: agents_skill.clone(),
+        });
+    }
+    let agents_link = ((omp || !profiles.is_empty())
+        && fs::symlink_metadata(&agents_skill).is_ok())
+    .then_some(agents_skill.as_path());
     let claude_skill = claude.map(|dir| dir.join("skills").join(NAME));
     if let Some(path) = &claude_skill {
         let want = match agents_link {
@@ -177,14 +199,23 @@ fn install(claude: Option<&Path>, profiles: &[Profile], agents_skills: &Path) ->
             outcome: place(path, want),
             path: path.clone(),
         });
+        if omp {
+            entries.push(Entry {
+                agent: "omp".into(),
+                path: path.clone(),
+                outcome: Outcome::Loads,
+            });
+        }
     }
 
     if let Some(path) = agents_link {
-        entries.push(Entry {
-            agent: "pi".into(),
-            path: path.to_owned(),
-            outcome: Outcome::AgentsSkill,
-        });
+        if !profiles.is_empty() {
+            entries.push(Entry {
+                agent: "pi".into(),
+                path: path.to_owned(),
+                outcome: Outcome::AgentsSkill,
+            });
+        }
         return entries;
     }
     let link = claude_skill.as_deref().filter(|path| is_skill(path));
@@ -364,7 +395,7 @@ mod tests {
         let profiles = [profile(home, "pi"), profile(home, "pi-work")];
         let agents = home.join(".agents/skills");
 
-        let entries = install(Some(&claude), &profiles, &agents);
+        let entries = install(Some(&claude), &profiles, &agents, false);
         assert_eq!(
             outcomes(&entries),
             [
@@ -383,7 +414,7 @@ mod tests {
             assert_eq!(fs::read_link(&link).unwrap(), claude_skill);
         }
 
-        let again = install(Some(&claude), &profiles, &agents);
+        let again = install(Some(&claude), &profiles, &agents, false);
         assert_eq!(
             outcomes(&again),
             [
@@ -398,7 +429,7 @@ mod tests {
     fn pi_alone_gets_its_own_stub() {
         let home = tempfile::tempdir().unwrap();
         let profiles = [profile(home.path(), "pi")];
-        let entries = install(None, &profiles, &home.path().join(".agents/skills"));
+        let entries = install(None, &profiles, &home.path().join(".agents/skills"), false);
         assert_eq!(outcomes(&entries), ["pi (pi): Installed"]);
         let file = profiles[0].dir.join("skills/draftmux/SKILL.md");
         assert_eq!(fs::read_to_string(file).unwrap(), STUB);
@@ -428,6 +459,7 @@ mod tests {
             Some(&claude),
             &[edited, dangling.clone()],
             &home.join(".agents/skills"),
+            false,
         );
         assert_eq!(
             outcomes(&entries),
@@ -459,7 +491,7 @@ mod tests {
         fs::write(agents.join("draftmux/SKILL.md"), "mine").unwrap();
         let profiles = [profile(home, "pi")];
 
-        let entries = install(Some(&claude), &profiles, &agents);
+        let entries = install(Some(&claude), &profiles, &agents, false);
         assert_eq!(
             outcomes(&entries),
             ["Claude Code: Installed", "pi: AgentsSkill"]
@@ -477,11 +509,11 @@ mod tests {
         let home = home.path();
         let profiles = [profile(home, "pi")];
         let agents = home.join(".agents/skills");
-        install(None, &profiles, &agents);
+        install(None, &profiles, &agents, false);
 
         let claude = home.join(".claude");
         fs::create_dir(&claude).unwrap();
-        let entries = install(Some(&claude), &profiles, &agents);
+        let entries = install(Some(&claude), &profiles, &agents, false);
         assert_eq!(
             outcomes(&entries),
             ["Claude Code: Installed", "pi (pi): Updated"]
@@ -500,7 +532,7 @@ mod tests {
         fs::create_dir_all(claude.join("skills/draftmux")).unwrap();
         let profiles = [profile(home, "pi")];
 
-        let entries = install(Some(&claude), &profiles, &home.join(".agents/skills"));
+        let entries = install(Some(&claude), &profiles, &home.join(".agents/skills"), false);
         assert_eq!(
             outcomes(&entries),
             ["Claude Code: Taken", "pi (pi): Installed"]
@@ -535,6 +567,7 @@ mod tests {
             Some(&claude),
             &[copied, extra],
             &home.join(".agents/skills"),
+            false,
         );
         assert_eq!(
             outcomes(&entries),
@@ -553,5 +586,37 @@ mod tests {
             fs::read_to_string(extra_skill.join("SKILL.md")).unwrap(),
             old
         );
+    }
+
+    #[test]
+    fn omp_alone_gets_the_agents_stub_which_covers_pi() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let agents = home.join(".agents/skills");
+        let profiles = [profile(home, "pi")];
+
+        let entries = install(None, &profiles, &agents, true);
+        assert_eq!(outcomes(&entries), ["omp: Installed", "pi: AgentsSkill"]);
+        assert_eq!(
+            fs::read_to_string(agents.join("draftmux/SKILL.md")).unwrap(),
+            STUB
+        );
+        assert!(fs::symlink_metadata(profiles[0].dir.join("skills/draftmux")).is_err());
+
+        let again = install(None, &[], &agents, true);
+        assert_eq!(outcomes(&again), ["omp: Present"]);
+    }
+
+    #[test]
+    fn omp_loads_the_claude_skill() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let claude = home.join(".claude");
+        fs::create_dir(&claude).unwrap();
+        let agents = home.join(".agents/skills");
+
+        let entries = install(Some(&claude), &[], &agents, true);
+        assert_eq!(outcomes(&entries), ["Claude Code: Installed", "omp: Loads"]);
+        assert!(fs::symlink_metadata(agents.join("draftmux")).is_err());
     }
 }

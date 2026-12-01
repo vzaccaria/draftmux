@@ -49,23 +49,6 @@ pub fn session_model(file: &Path) -> Option<String> {
         })
 }
 
-/// Creates a new, empty omp session for `cwd` in `dir`, named as omp names
-/// its sessions (`<timestamp>_<id>.jsonl`), and returns its path. Without a
-/// model change omp starts it on the profile's default model.
-pub fn new_session(dir: &Path, cwd: &Path) -> io::Result<PathBuf> {
-    let id = uuid::Uuid::now_v7().to_string();
-    let now = Utc::now();
-    let stamp = now.format("%Y-%m-%dT%H-%M-%S-%3fZ");
-    let file = dir.join(format!("{stamp}_{id}.jsonl"));
-    fs::create_dir_all(dir)?;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&file)?;
-    write_header(&file, cwd, &id, now)?;
-    Ok(file)
-}
-
 /// Writes a session header into `file` when it is missing or empty, since
 /// omp resumes only a session file that has one.
 pub(crate) fn ensure_header(file: &Path, cwd: &Path) -> io::Result<()> {
@@ -185,14 +168,14 @@ mod tests {
     #[test]
     fn new_sessions_and_their_removal() {
         let dir = tempfile::tempdir().unwrap();
-        let file = new_session(dir.path(), Path::new("/work")).unwrap();
-        assert_eq!(file.parent(), Some(dir.path()));
+        let file = dir.path().join("2026-12-01T10-00-00-000Z_s.jsonl");
+        ensure_header(&file, Path::new("/work")).unwrap();
         let lock = dir.path().join(format!(
             ".{}.lock.os",
             file.file_name().unwrap().to_str().unwrap()
         ));
         fs::write(&lock, "").unwrap();
-        assert_eq!(session_files(dir.path()), [file.clone()]);
+        assert_eq!(session_files(dir.path()), std::slice::from_ref(&file));
 
         remove_session(&file);
         assert!(!file.exists());

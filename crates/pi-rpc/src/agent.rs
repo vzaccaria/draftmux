@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use futures::channel::{mpsc, oneshot};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -25,16 +26,59 @@ use crate::protocol::{
 /// environment; the agent adds arguments, cwd and the variables below.
 pub type CommandFactory = Arc<dyn Fn() -> Command + Send + Sync>;
 
+/// The agent a draft's process runs. oh-my-pi (`omp`) speaks pi's RPC
+/// protocol, but takes other flags, keeps its own sessions and has named
+/// profiles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Flavor {
+    #[default]
+    Pi,
+    /// `profile` names one of omp's named profiles, run with
+    /// `OMP_PROFILE`; without one, the profile in the agent dir runs with
+    /// `PI_CODING_AGENT_DIR`.
+    Omp { profile: Option<String> },
+}
+
+impl Flavor {
+    /// The agent's name in messages.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Flavor::Pi => "pi",
+            Flavor::Omp { .. } => "omp",
+        }
+    }
+
+    /// Makes `command` run with the profile in `agent_dir`: pi's as
+    /// `PI_CODING_AGENT_DIR`, omp's as
+    /// [`OmpProfile::set_env`](draftmux_pi_profiles::OmpProfile::set_env)
+    /// sets it.
+    pub fn set_profile(&self, command: &mut Command, agent_dir: &Path) {
+        match self {
+            Flavor::Pi => {
+                command.env("PI_CODING_AGENT_DIR", agent_dir);
+            }
+            Flavor::Omp { profile } => draftmux_pi_profiles::OmpProfile {
+                dir: agent_dir.to_path_buf(),
+                name: profile.clone(),
+            }
+            .set_env(command),
+        }
+    }
+}
+
 /// Everything needed to start a draft's pi process.
 pub struct LaunchSpec {
     pub command: CommandFactory,
-    /// The draft's pi session file (`PiSession::session_file` in storage).
+    /// pi, or omp with the command running `omp`.
+    pub flavor: Flavor,
+    /// The draft's session file (`PiSession::session_file` or
+    /// `OmpSession::session_file` in storage).
     pub session_file: PathBuf,
     /// The bundled `pi-extension/draftmux.ts`.
     pub extension: PathBuf,
     /// The draft's working directory.
     pub cwd: PathBuf,
-    /// The draft's pi profile, set as `PI_CODING_AGENT_DIR`.
+    /// The draft's profile, set as [`Flavor::set_profile`] sets it.
     pub agent_dir: PathBuf,
     pub draft_path: PathBuf,
     pub instructions: Option<String>,
@@ -47,20 +91,38 @@ pub struct LaunchSpec {
 
 impl LaunchSpec {
     /// `pi --mode rpc --session <file> -e <ext>` with the environment the
-    /// bundled extension reads (see `pi-extension/README.md`).
-    fn command(&self) -> Command {
+    /// bundled extension reads (see `pi-extension/README.md`). omp runs as
+    /// `omp --mode rpc --resume <file> --model <provider/id>`: it resumes
+    /// only a session file with a header, written here when the file is
+    /// missing or empty, and exits when it can't restore the session's
+    /// model, so the model the session is on is passed when it names one.
+    fn command(&self) -> Result<Command, Error> {
         let mut command = (self.command)();
-        command
-            .arg("--mode")
-            .arg("rpc")
-            .arg("--session")
-            .arg(&self.session_file);
+        command.arg("--mode").arg("rpc");
+        match self.flavor {
+            Flavor::Pi => {
+                command.arg("--session").arg(&self.session_file);
+            }
+            Flavor::Omp { .. } => {
+                crate::omp::ensure_header(&self.session_file, &self.cwd).map_err(|err| {
+                    Error::Spawn(format!(
+                        "couldn't create the session {}: {err}",
+                        self.session_file.display()
+                    ))
+                })?;
+                command.arg("--resume").arg(&self.session_file);
+                if let Some(model) = crate::omp::session_model(&self.session_file) {
+                    command.arg("--model").arg(model);
+                }
+            }
+        }
         if !self.context_files {
             command.arg("--no-context-files");
         }
         draft_process(
             &mut command,
             &DraftProcess {
+                flavor: &self.flavor,
                 extension: &self.extension,
                 cwd: &self.cwd,
                 agent_dir: &self.agent_dir,
@@ -69,12 +131,13 @@ impl LaunchSpec {
                 summary: self.summary.as_deref(),
             },
         );
-        command
+        Ok(command)
     }
 }
 
 /// What a pi process running in draft mode is told about its draft.
 pub(crate) struct DraftProcess<'a> {
+    pub flavor: &'a Flavor,
     pub extension: &'a Path,
     pub cwd: &'a Path,
     pub agent_dir: &'a Path,
@@ -84,12 +147,19 @@ pub(crate) struct DraftProcess<'a> {
 }
 
 /// Adds `-e <ext>`, the cwd, the profile and the extension's environment.
+/// omp loads no other extensions and edits with pi's replacements, the
+/// form the bundled extension's draft guard reads.
 pub(crate) fn draft_process(command: &mut Command, draft: &DraftProcess) {
+    if let Flavor::Omp { .. } = draft.flavor {
+        command
+            .arg("--no-extensions")
+            .env("PI_EDIT_VARIANT", "replace");
+    }
+    draft.flavor.set_profile(command, draft.agent_dir);
     command
         .arg("-e")
         .arg(draft.extension)
         .current_dir(draft.cwd)
-        .env("PI_CODING_AGENT_DIR", draft.agent_dir)
         .env("DRAFTMUX_MODE", "draft")
         .env("DRAFTMUX_DRAFT_PATH", draft.draft_path);
     // The captured environment can carry values from a pi session the
@@ -226,6 +296,9 @@ struct Live {
     running: bool,
     /// Between `compaction_start` and `compaction_end`.
     compacting: bool,
+    /// omp reported the prompt's run aborted (`prompt_result`); its
+    /// `session_settled` follows.
+    aborted: bool,
     turn: Option<Turn>,
     stop_when_quiescent: bool,
     last_activity: Instant,
@@ -417,7 +490,10 @@ impl Agent {
             });
             Ok(rx)
         })();
-        async move { decode::<PromptData>(rx).await.map(|data| data.disposition) }
+        async move {
+            let data = reply(rx?).await?;
+            disposition(data.as_ref())
+        }
     }
 
     /// Aborts the current run. Does nothing when pi isn't running.
@@ -587,6 +663,19 @@ async fn decode<T: DeserializeOwned>(
     serde_json::from_value(data).map_err(|err| Error::Protocol(err.to_string()))
 }
 
+/// What pi did with a prompt, from its answer's data. omp answers an
+/// accepted prompt without a disposition and reports the outcome in
+/// `prompt_result` once it settled, so a prompt it accepted counts as
+/// started.
+fn disposition(data: Option<&Value>) -> Result<Disposition, Error> {
+    match data {
+        None => Ok(Disposition::Started),
+        Some(data) => PromptData::deserialize(data)
+            .map(|data| data.disposition)
+            .map_err(|err| Error::Protocol(err.to_string())),
+    }
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap()
@@ -642,7 +731,8 @@ impl Shared {
             inner.generation += 1;
             let generation = inner.generation;
             let weak = Arc::downgrade(self);
-            let conn = Connection::spawn(self.spec.command(), move |message| {
+            let command = self.spec.command()?;
+            let conn = Connection::spawn(command, move |message| {
                 on_message(&weak, generation, message)
             })
             .map_err(|err| Error::Spawn(err.to_string()))?;
@@ -653,6 +743,7 @@ impl Shared {
                 late_startup: None,
                 running: false,
                 compacting: false,
+                aborted: false,
                 turn: None,
                 stop_when_quiescent: false,
                 last_activity: Instant::now(),
@@ -738,6 +829,14 @@ fn on_message(shared: &Weak<Shared>, generation: u64, message: Message) {
             shared.emit(AgentEvent::Pi(Event::DialogCancelled { method, title }));
         }
         Message::Line(Incoming::Event(event)) => {
+            let event = match event {
+                // omp's end of a run, with the outcome its `prompt_result`
+                // gave, as pi reports it.
+                Event::SessionSettled => Event::AgentSettled {
+                    aborted: std::mem::take(&mut live.aborted),
+                },
+                event => event,
+            };
             match &event {
                 Event::AgentStart => {
                     live.running = true;
@@ -754,6 +853,22 @@ fn on_message(shared: &Weak<Shared>, generation: u64, message: Message) {
                     }
                     live.rearm(shared.request_timeout);
                 }
+                Event::PromptResult {
+                    id,
+                    agent_invoked,
+                    status,
+                } => {
+                    live.aborted |= status.as_deref() == Some("aborted");
+                    // A prompt omp handled without a run; it still settles.
+                    if !agent_invoked
+                        && live
+                            .turn
+                            .as_ref()
+                            .is_some_and(|turn| Some(&turn.id) == id.as_ref())
+                    {
+                        live.turn = None;
+                    }
+                }
                 Event::CompactionStart { .. } => live.compacting = true,
                 Event::CompactionEnd { .. } => {
                     live.compacting = false;
@@ -766,7 +881,10 @@ fn on_message(shared: &Weak<Shared>, generation: u64, message: Message) {
         Message::Exited { status, stderr } => {
             let mut live = inner.live.take().expect("checked above");
             live.fail_pending(Error::Exited);
-            let mut error = format!("pi exited unexpectedly ({status})");
+            let mut error = format!(
+                "{} exited unexpectedly ({status})",
+                shared.spec.flavor.name()
+            );
             if !stderr.is_empty() {
                 error.push_str(": ");
                 error.push_str(&stderr);
@@ -801,11 +919,10 @@ fn on_response(live: &mut Live, response: Response) -> Option<State> {
     if let Some(turn) = &mut live.turn
         && turn.id == id
     {
-        let disposition = reply.as_ref().ok().and_then(|data| {
-            serde_json::from_value::<PromptData>(data.clone()?)
-                .ok()
-                .map(|data| data.disposition)
-        });
+        let disposition = reply
+            .as_ref()
+            .ok()
+            .and_then(|data| disposition(data.as_ref()).ok());
         match disposition {
             Some(Disposition::Started | Disposition::Queued) => turn.started = true,
             Some(Disposition::Handled) | None => live.turn = None,
@@ -859,5 +976,139 @@ mod tests {
                 .get_envs()
                 .any(|env| env == ("PI_CACHE_RETENTION".as_ref(), Some("none".as_ref())))
         );
+    }
+
+    fn spec(dir: &Path, flavor: Flavor) -> LaunchSpec {
+        LaunchSpec {
+            command: Arc::new(|| Command::new("agent")),
+            flavor,
+            session_file: dir.join("session/s.jsonl"),
+            extension: PathBuf::from("/app/draftmux.ts"),
+            cwd: dir.to_path_buf(),
+            agent_dir: PathBuf::from("/home/.omp/profiles/work/agent"),
+            draft_path: dir.join("draft.md"),
+            instructions: None,
+            summary: None,
+            context_files: true,
+        }
+    }
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// `Some(None)` for a variable the command removes.
+    fn env(command: &Command, key: &str) -> Option<Option<String>> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn omp_resumes_the_session_on_its_model_with_only_the_bundled_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(
+            dir.path(),
+            Flavor::Omp {
+                profile: Some("work".into()),
+            },
+        );
+        let file = spec.session_file.to_str().unwrap().to_owned();
+
+        let command = spec.command().unwrap();
+        let header = std::fs::read_to_string(&spec.session_file).unwrap();
+        assert!(header.contains(r#""type":"session""#), "{header}");
+        assert_eq!(
+            args(&command),
+            [
+                "--mode",
+                "rpc",
+                "--resume",
+                &file,
+                "--no-extensions",
+                "-e",
+                "/app/draftmux.ts"
+            ]
+        );
+        assert_eq!(env(&command, "OMP_PROFILE"), Some(Some("work".into())));
+        assert_eq!(env(&command, "PI_CODING_AGENT_DIR"), Some(None));
+        assert_eq!(env(&command, "PI_PROFILE"), Some(None));
+        assert_eq!(
+            env(&command, "PI_EDIT_VARIANT"),
+            Some(Some("replace".into()))
+        );
+        assert_eq!(env(&command, "DRAFTMUX_MODE"), Some(Some("draft".into())));
+        assert_eq!(
+            env(&command, "PI_CACHE_RETENTION"),
+            Some(Some("long".into()))
+        );
+
+        // A model switch the session recorded is restored on the next start.
+        let model = r#"{"type":"model_change","id":"a","model":"anthropic/claude-haiku-4-5"}"#;
+        std::fs::write(&spec.session_file, format!("{header}{model}\n")).unwrap();
+        let command = spec.command().unwrap();
+        assert_eq!(
+            args(&command)[..6],
+            [
+                "--mode",
+                "rpc",
+                "--resume",
+                &file,
+                "--model",
+                "anthropic/claude-haiku-4-5"
+            ]
+        );
+    }
+
+    #[test]
+    fn omp_profile_folder_runs_with_the_agent_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec(dir.path(), Flavor::Omp { profile: None });
+        spec.context_files = false;
+        let command = spec.command().unwrap();
+        assert!(args(&command).iter().any(|arg| arg == "--no-context-files"));
+        assert_eq!(
+            env(&command, "PI_CODING_AGENT_DIR"),
+            Some(Some("/home/.omp/profiles/work/agent".into()))
+        );
+        assert_eq!(env(&command, "OMP_PROFILE"), Some(None));
+        assert_eq!(env(&command, "PI_PROFILE"), Some(None));
+    }
+
+    #[test]
+    fn pi_opens_the_session_it_is_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec(dir.path(), Flavor::Pi);
+        let file = spec.session_file.to_str().unwrap().to_owned();
+        let command = spec.command().unwrap();
+        assert_eq!(
+            args(&command),
+            [
+                "--mode",
+                "rpc",
+                "--session",
+                &file,
+                "-e",
+                "/app/draftmux.ts"
+            ]
+        );
+        assert!(!spec.session_file.exists());
+        assert_eq!(
+            env(&command, "PI_CODING_AGENT_DIR"),
+            Some(Some("/home/.omp/profiles/work/agent".into()))
+        );
+        assert_eq!(env(&command, "PI_EDIT_VARIANT"), None);
+    }
+
+    #[test]
+    fn omp_prompt_answers_without_a_disposition_start_a_run() {
+        assert_eq!(disposition(None), Ok(Disposition::Started));
+        let handled = serde_json::json!({"disposition": "handled"});
+        assert_eq!(disposition(Some(&handled)), Ok(Disposition::Handled));
+        assert!(disposition(Some(&serde_json::json!({}))).is_err());
     }
 }

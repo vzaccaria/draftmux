@@ -45,16 +45,20 @@ pub(crate) fn get<'a>(vars: &'a Vars, name: &str) -> Option<&'a OsString> {
         .map(|(_, v)| v)
 }
 
-/// The file names `pi` and `claude` are found under. On Windows, pi's
-/// installers provide `pi.exe` or npm's `pi.cmd`; Claude Code needs its
-/// native `claude.exe`, since multi-line arguments can't be passed to a
+/// The file names `pi`, `omp` and `claude` are found under. On Windows,
+/// pi's installers provide `pi.exe` or npm's `pi.cmd`; Claude Code needs
+/// its native `claude.exe`, since multi-line arguments can't be passed to a
 /// `.cmd` script.
 #[cfg(unix)]
 const PI: &[&str] = &["pi"];
 #[cfg(unix)]
+const OMP: &[&str] = &["omp"];
+#[cfg(unix)]
 const CLAUDE: &[&str] = &["claude"];
 #[cfg(windows)]
 const PI: &[&str] = &["pi.exe", "pi.cmd"];
+#[cfg(windows)]
+const OMP: &[&str] = &["omp.exe", "omp.cmd"];
 #[cfg(windows)]
 const CLAUDE: &[&str] = &["claude.exe"];
 
@@ -66,6 +70,7 @@ pub struct ShellEnv {
     /// (with common install directories added to `PATH`) is used instead.
     capture_error: Option<String>,
     pi: Option<PathBuf>,
+    omp: Option<PathBuf>,
     claude: Option<PathBuf>,
 }
 
@@ -123,6 +128,7 @@ impl ShellEnv {
         let path = get(&vars, "PATH").map(OsString::as_os_str);
         Self {
             pi: find_executable(PI, path),
+            omp: find_executable(OMP, path),
             claude: find_executable(CLAUDE, path),
             vars,
             capture_error,
@@ -132,6 +138,12 @@ impl ShellEnv {
     /// The pi executable, or an error to show in place of the agent.
     pub fn pi(&self) -> Result<&Path, Missing> {
         self.found(self.pi.as_deref(), "pi")
+    }
+
+    /// The oh-my-pi (`omp`) executable, or an error to show in place of the
+    /// agent.
+    pub fn omp(&self) -> Result<&Path, Missing> {
+        self.found(self.omp.as_deref(), "omp")
     }
 
     /// The first `claude` on the PATH, which may be a script that runs
@@ -197,6 +209,7 @@ impl fmt::Debug for ShellEnv {
             )
             .field("capture_error", &self.capture_error)
             .field("pi", &self.pi)
+            .field("omp", &self.omp)
             .field("claude", &self.claude)
             .finish()
     }
@@ -236,9 +249,10 @@ fn log_summary(env: &ShellEnv, started: Instant) {
             .map_or("missing".to_string(), |p| p.display().to_string())
     };
     eprintln!(
-        "shell-env: {source} in {} ms; pi: {}; claude: {}",
+        "shell-env: {source} in {} ms; pi: {}; omp: {}; claude: {}",
         started.elapsed().as_millis(),
         tool(&env.pi),
+        tool(&env.omp),
         tool(&env.claude),
     );
 }

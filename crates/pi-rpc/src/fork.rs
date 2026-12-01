@@ -1,5 +1,5 @@
-//! Creating a draft's session by forking the source pi session, once, at
-//! handoff.
+//! Creating a draft's session by forking the source pi or omp session,
+//! once, at handoff.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::agent::{DraftProcess, draft_process};
+use crate::agent::{DraftProcess, Flavor, draft_process};
 use crate::connection::{Connection, Message, STOP_TIMEOUT};
 use crate::protocol::{self, Incoming, State, ThinkingLevel};
 
 /// The fork of one handoff.
 pub struct ForkSpec {
-    /// The source pi session file. pi only reads it, apart from adding a
+    /// pi, or omp with the command running `omp`. Each forks only its own
+    /// sessions.
+    pub flavor: Flavor,
+    /// The source session file. pi only reads it, apart from adding a
     /// missing final newline.
     pub source: PathBuf,
     /// The draft's session dir; pi writes the new session file into it.
@@ -23,7 +26,7 @@ pub struct ForkSpec {
     pub extension: PathBuf,
     /// The source's working directory, which pi stamps into the new session.
     pub cwd: PathBuf,
-    /// The draft's pi profile, set as `PI_CODING_AGENT_DIR`.
+    /// The draft's profile, set as [`Flavor::set_profile`] sets it.
     pub agent_dir: PathBuf,
     pub draft_path: PathBuf,
     /// Without one, the fork continues on the source session's model.
@@ -57,10 +60,17 @@ pub struct Forked {
 /// it answers `get_state`, so a refused override, such as a model the profile
 /// lacks, is a warning rather than an error. pi has exited when this returns,
 /// and images in tool results have been replaced with a note.
-/// `command` is the base pi command, as a
+///
+/// omp also gets `--model` with the source session's model, since it exits
+/// when it can't restore it; it doesn't record a model given at startup, so
+/// the override still goes through `set_model`. A fork omp started but
+/// failed to finish is removed.
+///
+/// `command` is the base pi or omp command, as a
 /// [`CommandFactory`](crate::CommandFactory) builds it. Errors are messages
 /// for the user.
 pub fn fork(mut command: Command, spec: &ForkSpec) -> Result<Forked, String> {
+    let name = spec.flavor.name();
     command
         .arg("--mode")
         .arg("rpc")
@@ -68,9 +78,14 @@ pub fn fork(mut command: Command, spec: &ForkSpec) -> Result<Forked, String> {
         .arg(&spec.source)
         .arg("--session-dir")
         .arg(&spec.session_dir);
+    let omp = matches!(spec.flavor, Flavor::Omp { .. });
+    if omp && let Some(model) = crate::omp::session_model(&spec.source) {
+        command.arg("--model").arg(model);
+    }
     draft_process(
         &mut command,
         &DraftProcess {
+            flavor: &spec.flavor,
             extension: &spec.extension,
             cwd: &spec.cwd,
             agent_dir: &spec.agent_dir,
@@ -79,12 +94,18 @@ pub fn fork(mut command: Command, spec: &ForkSpec) -> Result<Forked, String> {
             summary: None,
         },
     );
+    let before = if omp {
+        crate::omp::session_files(&spec.session_dir)
+    } else {
+        Vec::new()
+    };
     let (tx, rx) = mpsc::channel();
     let conn = Connection::spawn(command, move |message| {
         let _ = tx.send(message);
     })
-    .map_err(|err| format!("couldn't start pi: {err}"))?;
+    .map_err(|err| format!("couldn't start {name}: {err}"))?;
     let mut rpc = Rpc {
+        name,
         conn,
         rx,
         next_id: 0,
@@ -95,19 +116,31 @@ pub fn fork(mut command: Command, spec: &ForkSpec) -> Result<Forked, String> {
     };
     let result = rpc.run(spec);
     rpc.close();
-    if let Ok(forked) = &result {
-        // The session works either way, so a failure leaves it as forked.
-        if let Err(err) = crate::images::strip_tool_result_images(&forked.session_file) {
-            eprintln!(
-                "draftmux: couldn't leave images out of {}: {err}",
-                forked.session_file.display()
-            );
+    match &result {
+        Ok(forked) => {
+            // The session works either way, so a failure leaves it as forked.
+            if let Err(err) = crate::images::strip_tool_result_images(&forked.session_file) {
+                eprintln!(
+                    "draftmux: couldn't leave images out of {}: {err}",
+                    forked.session_file.display()
+                );
+            }
         }
+        Err(_) if omp => {
+            for file in crate::omp::session_files(&spec.session_dir) {
+                if !before.contains(&file) {
+                    crate::omp::remove_session(&file);
+                }
+            }
+        }
+        Err(_) => {}
     }
     result
 }
 
 struct Rpc {
+    /// The agent's name in messages.
+    name: &'static str,
     conn: Connection,
     rx: mpsc::Receiver<Message>,
     next_id: u64,
@@ -123,12 +156,13 @@ struct Rpc {
 impl Rpc {
     fn run(&mut self, spec: &ForkSpec) -> Result<Forked, String> {
         let state: State = serde_json::from_value(self.request(&protocol::Command::GetState)?)
-            .map_err(|err| format!("unexpected get_state answer from pi: {err}"))?;
+            .map_err(|err| format!("unexpected get_state answer from {}: {err}", self.name))?;
         let file = match state.session_file {
             Some(file) if file.parent() == Some(&spec.session_dir) && file.is_file() => file,
             other => {
                 return Err(format!(
-                    "pi reported session file {} instead of a file in {}",
+                    "{} reported session file {} instead of a file in {}",
+                    self.name,
                     other.map_or("none".into(), |file| file.display().to_string()),
                     spec.session_dir.display()
                 ));
@@ -169,12 +203,16 @@ impl Rpc {
             let message = match self.rx.recv_timeout(wait) {
                 Ok(message) => message,
                 Err(_) => {
-                    let mut error =
-                        format!("pi didn't answer within {} s", self.timeout.as_secs_f32());
+                    let mut error = format!(
+                        "{} didn't answer within {} s",
+                        self.name,
+                        self.timeout.as_secs_f32()
+                    );
                     if let Some(title) = &self.dialog {
                         error.push_str(&format!(
-                            "; an extension showed a dialog while pi started (\"{title}\"), \
-                             which Draftmux can't answer"
+                            "; an extension showed a dialog while {} started (\"{title}\"), \
+                             which Draftmux can't answer",
+                            self.name
                         ));
                     }
                     return Err(error);
@@ -188,7 +226,8 @@ impl Rpc {
                         Ok(response.data.unwrap_or(Value::Null))
                     } else {
                         Err(format!(
-                            "pi rejected {}: {}",
+                            "{} rejected {}: {}",
+                            self.name,
                             response.command,
                             response.error.unwrap_or_default()
                         ))
@@ -201,7 +240,7 @@ impl Rpc {
                 Message::Line(_) => {}
                 Message::Exited { status, stderr } => {
                     self.exited = true;
-                    let mut error = format!("pi exited before answering ({status})");
+                    let mut error = format!("{} exited before answering ({status})", self.name);
                     if !stderr.is_empty() {
                         error.push_str(": ");
                         error.push_str(&stderr);

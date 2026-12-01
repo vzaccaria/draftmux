@@ -202,11 +202,13 @@ fn zsh_login_env_reaches_spawned_tools() {
     base.push(("INHERITED".into(), "from-app".into()));
 
     write_executable(&bin.join("claude"), "");
+    write_executable(&bin.join("omp"), "");
 
     let env = capture("/bin/zsh", base, TIMEOUT);
     assert_eq!(env.capture_error, None);
     assert_eq!(env.pi().unwrap(), bin.join("pi"));
     assert_eq!(env.claude().unwrap(), bin.join("claude"));
+    assert_eq!(env.omp().unwrap(), bin.join("omp"));
     assert!(
         env.vars()
             .iter()

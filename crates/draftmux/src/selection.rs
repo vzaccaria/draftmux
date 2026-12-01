@@ -8,7 +8,9 @@
 //! `DRAFTMUX_MODE=selection`, so the extension blocks every tool call and
 //! caches the conversation for the next call, and `PI_CACHE_RETENTION=long`
 //! as for the draft's chat, so that cache lasts an hour and each reads what
-//! the other cached.
+//! the other cached. omp runs the same way, with `--resume` for `--session`
+//! and always a `--model`, the draft's unless the call has its own, since
+//! omp exits when it can't restore the session's model.
 //!
 //! Claude Code: each call continues a copy of the draft's conversation in the
 //! temporary directory as a new session that isn't saved, with no tools
@@ -36,7 +38,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use draftmux_claude_rpc::{DraftSession, Oneshot};
-use draftmux_pi_rpc::ThinkingLevel;
+use draftmux_pi_rpc::{Flavor, ThinkingLevel};
 use draftmux_storage::{Backend as DraftBackend, Meta, Target};
 use serde::Deserialize;
 
@@ -151,10 +153,13 @@ impl Action {
 /// The agent a call runs on: the draft's, with what starting it takes.
 pub enum Backend {
     Pi {
+        /// pi, or omp with `pi` running `omp`.
+        flavor: Flavor,
         /// A command for the pi executable.
         pi: Command,
         extension: PathBuf,
-        /// The draft's pi session file (`PiSession::session_file`).
+        /// The draft's session file (`PiSession::session_file` or
+        /// `OmpSession::session_file`).
         session_file: PathBuf,
         agent_dir: PathBuf,
     },
@@ -241,6 +246,7 @@ impl Warm {
             .map_err(|err| format!("Couldn't create a temporary session directory: {err}"))?;
         let (agent, command) = match backend {
             Backend::Pi {
+                flavor,
                 pi,
                 extension,
                 session_file,
@@ -257,8 +263,9 @@ impl Warm {
                         session_file.display()
                     )
                 })?;
-                let command = command(pi, cwd, &copy, &agent_dir, &extension, config);
-                (Agent::Pi, command)
+                let agent = Agent::of_flavor(&flavor);
+                let command = command(pi, &flavor, cwd, &copy, &agent_dir, &extension, config);
+                (agent, command)
             }
             Backend::Claude {
                 program,
@@ -331,7 +338,11 @@ fn oneshot(
 /// file's size and modification time.
 fn key(backend: &Backend, cwd: &Path, config: &SelectionConfig) -> Result<String, String> {
     let (agent, conversation) = match backend {
-        Backend::Pi { session_file, .. } => (Agent::Pi, Some(session_file.clone())),
+        Backend::Pi {
+            flavor,
+            session_file,
+            ..
+        } => (Agent::of_flavor(flavor), Some(session_file.clone())),
         Backend::Claude {
             program,
             env,
@@ -412,7 +423,7 @@ fn run_with_usage(
         ..
     } = warm;
     let input = match agent {
-        Agent::Pi => prompt,
+        Agent::Pi | Agent::Omp => prompt,
         Agent::Claude => Oneshot::input(&prompt),
     };
     let with_whitespace = |options: Vec<String>| {
@@ -464,7 +475,7 @@ fn settings(agent: Agent, config: &SelectionConfig) -> String {
     let thinking = match (&config.effort, config.thinking, agent) {
         (Some(effort), _, _) => format!("effort {effort}"),
         (None, Some(thinking), _) => format!("thinking {}", thinking.as_str()),
-        (None, None, Agent::Pi) => "thinking of the session".to_owned(),
+        (None, None, Agent::Pi | Agent::Omp) => "thinking of the session".to_owned(),
         (None, None, Agent::Claude) => "default effort".to_owned(),
     };
     format!("model {model}, {thinking}")
@@ -502,9 +513,11 @@ fn timings(
 /// pi continuing `session_copy`, a copy of the draft's session that keeps its
 /// session ID: OpenAI providers key their prompt cache on it, so the call
 /// reads the cache the draft's chat and earlier calls wrote, where a fork's
-/// new ID would miss it every time.
+/// new ID would miss it every time. omp resumes the copy on the call's model
+/// or else the session's, and loads only the bundled extension.
 fn command(
     mut pi: Command,
+    flavor: &Flavor,
     cwd: &Path,
     session_copy: &Path,
     agent_dir: &Path,
@@ -514,23 +527,32 @@ fn command(
     // The prompt goes to stdin, which pi reads as the prompt: Windows
     // limits a command line to 32K characters, and a `.cmd` shim's arguments
     // can't span lines.
-    pi.args(["--mode", "json"])
-        .arg("-p")
-        .arg("--session")
-        .arg(session_copy)
-        .arg("-e")
-        .arg(extension);
+    pi.args(["--mode", "json"]).arg("-p");
+    let model = match flavor {
+        Flavor::Pi => {
+            pi.arg("--session").arg(session_copy);
+            config.model.clone()
+        }
+        Flavor::Omp { .. } => {
+            pi.arg("--resume").arg(session_copy).arg("--no-extensions");
+            config
+                .model
+                .clone()
+                .or_else(|| draftmux_pi_rpc::omp::session_model(session_copy))
+        }
+    };
+    pi.arg("-e").arg(extension);
     if !config.context_files {
         pi.arg("--no-context-files");
     }
-    if let Some(model) = &config.model {
+    if let Some(model) = &model {
         pi.arg("--model").arg(model);
-        if let Some(thinking) = config.thinking {
+        if let Some(thinking) = config.thinking.filter(|_| config.model.is_some()) {
             pi.arg("--thinking").arg(thinking.as_str());
         }
     }
+    flavor.set_profile(&mut pi, agent_dir);
     pi.current_dir(cwd)
-        .env("PI_CODING_AGENT_DIR", agent_dir)
         .env("DRAFTMUX_MODE", "selection")
         // The captured environment can carry values from a pi session the
         // app was launched from; selection mode reads none of them.
@@ -821,6 +843,7 @@ mod tests {
         let session_file = drafts.join("s.jsonl");
         fs::write(&session_file, "{}\n").unwrap();
         Backend::Pi {
+            flavor: Flavor::Pi,
             pi,
             extension: "/ext".into(),
             session_file,
@@ -946,6 +969,7 @@ mod tests {
         let build = |config: &SelectionConfig| {
             let command = command(
                 Command::new("pi"),
+                &Flavor::Pi,
                 &request.cwd,
                 Path::new("/tmp/s/s.jsonl"),
                 Path::new("/profile"),
@@ -983,6 +1007,7 @@ mod tests {
         chosen.env("PI_CACHE_RETENTION", "none");
         let chosen = super::command(
             chosen,
+            &Flavor::Pi,
             &request.cwd,
             Path::new("/s.jsonl"),
             Path::new("/profile"),
@@ -1011,6 +1036,73 @@ mod tests {
 
         config.context_files = false;
         assert_eq!(build(&config).1[7], "--no-context-files");
+    }
+
+    #[test]
+    fn omp_resumes_the_copy_on_a_model_in_the_draft_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("s.jsonl");
+        fs::write(
+            &copy,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"s\"}\n\
+             {\"type\":\"model_change\",\"id\":\"1\",\"model\":\"anthropic/claude-opus-5-5\"}\n",
+        )
+        .unwrap();
+        let copy_arg = copy.to_str().unwrap();
+        let flavor = Flavor::Omp {
+            profile: Some("work".into()),
+        };
+        let mut config = SelectionConfig {
+            thinking: Some(ThinkingLevel::High),
+            context_files: false,
+            ..SelectionConfig::default()
+        };
+        let build = |config: &SelectionConfig| {
+            command(
+                Command::new("omp"),
+                &flavor,
+                Path::new("/repo"),
+                &copy,
+                Path::new("/home/.omp/profiles/work/agent"),
+                Path::new("/ext/draftmux.ts"),
+                config,
+            )
+        };
+        let args = |command: &Command| -> Vec<String> {
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // The draft's model, at the thinking the session restores.
+        let command = build(&config);
+        assert_eq!(
+            args(&command),
+            [
+                "--mode",
+                "json",
+                "-p",
+                "--resume",
+                copy_arg,
+                "--no-extensions",
+                "-e",
+                "/ext/draftmux.ts",
+                "--no-context-files",
+                "--model",
+                "anthropic/claude-opus-5-5"
+            ]
+        );
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&("OMP_PROFILE".as_ref(), Some("work".as_ref()))));
+        assert!(envs.contains(&("PI_CODING_AGENT_DIR".as_ref(), None)));
+        assert!(envs.contains(&("DRAFTMUX_MODE".as_ref(), Some("selection".as_ref()))));
+
+        config.model = Some("openai/gpt-6".into());
+        assert_eq!(
+            args(&build(&config))[9..],
+            ["--model", "openai/gpt-6", "--thinking", "high"]
+        );
     }
 
     #[test]
@@ -1155,6 +1247,7 @@ echo '{"type":"agent_settled","aborted":false}'"#,
             let mut pi = Command::new("/bin/sh");
             pi.arg(&script);
             Backend::Pi {
+                flavor: Flavor::Pi,
                 pi,
                 extension: "/ext".into(),
                 session_file: session_file.clone(),
@@ -1540,6 +1633,7 @@ echo '{"type":"agent_settled","aborted":false}'"#,
         let started = std::time::Instant::now();
         let mut first_preview = None;
         let backend = Backend::Pi {
+            flavor: Flavor::Pi,
             pi: Command::new("pi"),
             extension: extension.to_path_buf(),
             session_file: session_file.clone(),
@@ -1583,6 +1677,7 @@ echo '{"type":"agent_settled","aborted":false}'"#,
         // Continuing the sentence at the cursor streams one line of text.
         let continuation = run(
             Backend::Pi {
+                flavor: Flavor::Pi,
                 pi: Command::new("pi"),
                 extension: extension.to_path_buf(),
                 session_file: session_file.clone(),

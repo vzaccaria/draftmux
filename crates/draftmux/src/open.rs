@@ -20,16 +20,16 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use claude_convert::ModelSelection;
 use draftmux_claude_rpc::Snapshot;
-use draftmux_pi_rpc::{ForkSpec, ModelOverride};
+use draftmux_pi_rpc::{Flavor, ForkSpec, ModelOverride};
 use draftmux_settings::{DraftBackend, Settings};
 use draftmux_storage::{
-    Backend, ClaudeFork, ClaudeSession, Draft, LinkedFile, NewDraft, PiSession, Source, SourceKind,
-    Store, Target,
+    Backend, ClaudeFork, ClaudeSession, Draft, LinkedFile, NewDraft, OmpSession, PiSession, Source,
+    SourceKind, Store, Target,
 };
 
 use crate::{ipc, resources, source};
 
-/// How long pi gets to start and fork the source session.
+/// How long pi or omp gets to start and fork the source session.
 const FORK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Create a draft from a pi or Claude Code session, focus it in the app and
@@ -92,16 +92,22 @@ fn target_parser() -> impl TypedValueParser<Value = Target> {
 
 /// Runs the command and returns the process exit code.
 pub fn main(args: Args) -> Result<u8> {
-    // pi runs with the environment of the agent shell that called `open`,
-    // which has the PATH and API keys the source session used.
+    // pi and omp run with the environment of the agent shell that called
+    // `open`, which has the PATH and API keys the source session used.
     #[cfg(unix)]
-    let program = PathBuf::from("pi");
+    let program = |flavor: &Flavor| PathBuf::from(flavor.name());
     // Windows doesn't search PATH for npm's `pi.cmd` by the bare name.
     #[cfg(windows)]
-    let program = shell_env::ShellEnv::capture()
-        .pi()
-        .map_or_else(|_| PathBuf::from("pi"), Path::to_path_buf);
-    let pi = || Command::new(&program);
+    let env = shell_env::ShellEnv::capture();
+    #[cfg(windows)]
+    let program = |flavor: &Flavor| {
+        let found = match flavor {
+            Flavor::Pi => env.pi(),
+            Flavor::Omp { .. } => env.omp(),
+        };
+        found.map_or_else(|_| PathBuf::from(flavor.name()), Path::to_path_buf)
+    };
+    let pi = |flavor: &Flavor| Command::new(program(flavor));
     let claude = claude_available;
     let settings = load_settings();
     let mut args = args;
@@ -182,16 +188,17 @@ pub(crate) fn is_repository_markdown(file: &Path) -> bool {
         .is_ok_and(|status| status.code() == Some(1))
 }
 
-/// `pi` builds the base pi command; `claude` fails, with a message for the
-/// user, unless the app can run Claude Code. `settings` are resolved for the
-/// source session's directory and kept in the draft. Unless they set a
-/// drafting model, a pi source continues on its own model, a Claude Code
-/// source converted to pi on the profile's default and one on Claude Code on
-/// its own model.
+/// `pi` builds the base pi or omp command; `claude` fails, with a message
+/// for the user, unless the app can run Claude Code. `settings` are resolved
+/// for the source session's directory and kept in the draft. Unless they set
+/// a drafting model, a pi or omp source continues on its own model, a
+/// Claude Code source converted to pi on the profile's default and one on
+/// Claude Code on its own model. An omp source continues on omp, in the
+/// profile it was written in.
 fn create(
     args: &Args,
     store: &Store,
-    pi: &dyn Fn() -> Command,
+    pi: &dyn Fn(&Flavor) -> Command,
     claude: &dyn Fn() -> Result<(), String>,
     settings: &Settings,
 ) -> Result<Draft> {
@@ -206,10 +213,14 @@ fn create(
         Some(backend) => backend == BackendArg::Claude,
         None => resolved.backend.value == DraftBackend::SameAsSource,
     } && info.kind == SourceKind::Claude;
-    if args.backend == Some(BackendArg::Claude) && info.kind == SourceKind::Pi {
+    if args.backend == Some(BackendArg::Claude) && info.kind != SourceKind::Claude {
+        let agent = match info.kind {
+            SourceKind::Omp => "omp",
+            _ => "pi",
+        };
         bail!(
-            "{} is a pi session, and Claude Code can only continue its own sessions; \
-             leave out --backend claude to continue it on pi",
+            "{} is a {agent} session, and Claude Code can only continue its own sessions; \
+             leave out --backend claude to continue it on {agent}",
             path.display()
         );
     }
@@ -284,6 +295,78 @@ fn create(
         }
         return create_claude(store, new, session, &path, claude);
     }
+    let model = resolved.model_override();
+    if info.kind == SourceKind::Omp {
+        if args.pi_agent_dir.is_some() {
+            bail!(
+                "{} is an omp session, which continues in the omp profile it was written in; \
+                 leave out --pi-agent-dir",
+                path.display()
+            );
+        }
+        if !info.cwd.is_dir() {
+            bail!(
+                "{} was started in {}, which no longer exists",
+                path.display(),
+                info.cwd.display()
+            );
+        }
+        let profile = omp_profile(&path, &home)?;
+        let new = NewDraft {
+            target,
+            title: String::new(),
+            source: Some(Source {
+                kind: info.kind,
+                path: path.clone(),
+            }),
+            cwd: info.cwd,
+            backend: Backend::omp(&profile.dir, profile.name.clone()),
+            note: args.note.clone(),
+            summary: summary.clone(),
+            settings: resolved.draft_settings(),
+            text,
+            file,
+        };
+        let session = |session_file| {
+            Backend::Omp(OmpSession {
+                agent_dir: profile.dir.clone(),
+                profile: profile.name.clone(),
+                session_file: Some(session_file),
+            })
+        };
+        // Without the history the session names no model and omp starts it
+        // on the profile's default.
+        if summary.is_some() {
+            return store.create_with_session(new, |draft| {
+                let file = draftmux_pi_rpc::omp::new_session(&draft.session_dir(), &draft.meta.cwd)
+                    .context("creating the omp session")?;
+                Ok(session(file))
+            });
+        }
+        let extension = resources::pi_extension()?;
+        let flavor = Flavor::Omp {
+            profile: profile.name.clone(),
+        };
+        return store.create_with_session(new, |draft| {
+            let spec = ForkSpec {
+                flavor: flavor.clone(),
+                source: path.clone(),
+                session_dir: draft.session_dir(),
+                extension,
+                cwd: draft.meta.cwd.clone(),
+                agent_dir: profile.dir.clone(),
+                draft_path: draft.draft_path(),
+                model,
+                timeout: FORK_TIMEOUT,
+            };
+            let forked = draftmux_pi_rpc::fork(pi(&flavor), &spec)
+                .map_err(|err| anyhow!("forking {}: {err}", path.display()))?;
+            if let Some(warning) = forked.warning {
+                eprintln!("draftmux: {warning}");
+            }
+            Ok(session(forked.session_file))
+        });
+    }
     let pi_agent_dir = source::resolve_profile(
         args.pi_agent_dir.as_deref(),
         &path,
@@ -291,7 +374,6 @@ fn create(
         resolved.profile.value.as_deref(),
         &home,
     )?;
-    let model = resolved.model_override();
     // A Claude Code transcript is converted to continue on pi.
     let new = |path, cwd, pi_agent_dir: &Path| NewDraft {
         target,
@@ -340,6 +422,7 @@ fn create(
             let extension = resources::pi_extension()?;
             store.create_with_session(new(path.clone(), info.cwd, &pi_agent_dir), |draft| {
                 let spec = ForkSpec {
+                    flavor: Flavor::Pi,
                     source: path.clone(),
                     session_dir: draft.session_dir(),
                     extension,
@@ -349,7 +432,7 @@ fn create(
                     model,
                     timeout: FORK_TIMEOUT,
                 };
-                let forked = draftmux_pi_rpc::fork(pi(), &spec)
+                let forked = draftmux_pi_rpc::fork(pi(&Flavor::Pi), &spec)
                     .map_err(|err| anyhow!("forking {}: {err}", path.display()))?;
                 if let Some(warning) = forked.warning {
                     eprintln!("draftmux: {warning}");
@@ -372,7 +455,36 @@ fn create(
                 }))
             })
         }
+        SourceKind::Omp => unreachable!("an omp source continues on omp, above"),
     }
+}
+
+/// The omp profile that wrote `source`: the one among the user's whose
+/// `sessions` folder holds it, else the profile folder it is in
+/// (`<profile>/sessions/<cwd slug>/<file>`), run with
+/// `PI_CODING_AGENT_DIR`.
+fn omp_profile(source: &Path, home: &Path) -> Result<draftmux_pi_profiles::OmpProfile> {
+    if let Some(profile) = draftmux_pi_profiles::detect_omp(home)
+        .into_iter()
+        .find(|profile| source.starts_with(profile.dir.join("sessions")))
+    {
+        return Ok(profile);
+    }
+    let dir = source
+        .parent()
+        .and_then(Path::parent)
+        .filter(|sessions| sessions.file_name().is_some_and(|name| name == "sessions"))
+        .and_then(Path::parent)
+        .with_context(|| {
+            format!(
+                "{} isn't in an omp profile's sessions folder",
+                source.display()
+            )
+        })?;
+    Ok(draftmux_pi_profiles::OmpProfile {
+        dir: dir.to_path_buf(),
+        name: None,
+    })
 }
 
 /// Creates the Claude draft `new`, whose `session` forks a snapshot of
@@ -544,9 +656,9 @@ cat > /dev/null
 "#;
 
     #[cfg(unix)]
-    fn fake_pi(args_file: &Path) -> impl Fn() -> Command + use<> {
+    fn fake_pi(args_file: &Path) -> impl Fn(&Flavor) -> Command + use<> {
         let args_file = args_file.to_owned();
-        move || {
+        move |_: &Flavor| {
             let mut command = Command::new("sh");
             command
                 .args(["-c", FAKE_PI, "fake-pi"])
@@ -555,7 +667,7 @@ cat > /dev/null
         }
     }
 
-    fn no_pi() -> Command {
+    fn no_pi(_: &Flavor) -> Command {
         panic!("pi isn't needed")
     }
 
@@ -645,7 +757,7 @@ cat > /dev/null
         fs::create_dir_all(&cwd).unwrap();
         let session = pi_session(&tmp.path().join("agent"), &cwd);
         let store = Store::new(tmp.path().join("drafts"));
-        let pi = || {
+        let pi = |_: &Flavor| {
             let mut command = Command::new("sh");
             command.args(["-c", "echo 'Error: no such model' >&2; exit 1"]);
             command
@@ -1418,7 +1530,7 @@ cat > /dev/null
         let session = pi_session(&profile, &cwd);
         let store = Store::new(tmp.path().join("drafts"));
         // Answers get_state, then refuses set_model.
-        let pi = || {
+        let pi = |_: &Flavor| {
             let mut command = Command::new("sh");
             command.args(["-c", REFUSING_PI, "fake-pi"]);
             command
@@ -1575,6 +1687,7 @@ cat > /dev/null
         let env = env.clone();
         let spec = LaunchSpec {
             command: Arc::new(move || env.command(&pi)),
+            flavor: Flavor::Pi,
             session_file: session_file.to_owned(),
             extension: resources::pi_extension().unwrap(),
             cwd: cwd.to_owned(),
@@ -1656,7 +1769,7 @@ cat > /dev/null
         fs::write(&source, &original).unwrap();
         let store = Store::new(tmp.path().join("drafts"));
         let pi_path = env.pi().unwrap().to_owned();
-        let pi = || env.command(&pi_path);
+        let pi = |_: &Flavor| env.command(&pi_path);
         let args = parse(&[
             source.to_str().unwrap(),
             "--pi-agent-dir",
@@ -1703,7 +1816,7 @@ cat > /dev/null
         let (state, _) = real_pi_state(&env, &profile, &file, &cwd);
         let model = state.model.unwrap();
         assert_eq!((model.provider, model.id), (default.provider, default.id));
-        assert_eq!(state.thinking_level, thinking);
+        assert_eq!(state.thinking_level, Some(thinking));
 
         assert_eq!(
             fs::read_to_string(&source).unwrap(),

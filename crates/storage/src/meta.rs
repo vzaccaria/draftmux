@@ -61,21 +61,23 @@ impl Meta {
     }
 
     /// Whether the draft's agent was ever sent a prompt, as far as its
-    /// session shows: a pi session file with a message, or a Claude Code
-    /// session with a transcript. A pi session file that can't be read
+    /// session shows: a pi or omp session file with a message, or a Claude
+    /// Code session with a transcript. A session file that can't be read
     /// counts as started.
     pub fn chat_started(&self) -> bool {
-        match &self.backend {
-            Backend::Pi(pi) => pi.session_file.as_ref().is_some_and(|file| {
-                std::fs::read_to_string(file).map_or(true, |text| {
-                    text.lines().any(|line| {
-                        serde_json::from_str::<serde_json::Value>(line)
-                            .is_ok_and(|entry| entry["type"] == "message")
-                    })
+        let session_file = match &self.backend {
+            Backend::Pi(pi) => &pi.session_file,
+            Backend::Omp(omp) => &omp.session_file,
+            Backend::Claude(claude) => return claude.transcript.is_some(),
+        };
+        session_file.as_ref().is_some_and(|file| {
+            std::fs::read_to_string(file).map_or(true, |text| {
+                text.lines().any(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .is_ok_and(|entry| entry["type"] == "message")
                 })
-            }),
-            Backend::Claude(claude) => claude.transcript.is_some(),
-        }
+            })
+        })
     }
 
     /// Whether the text is in Slack's mrkdwn rather than Markdown.
@@ -87,15 +89,25 @@ impl Meta {
     pub fn pi(&self) -> Option<&PiSession> {
         match &self.backend {
             Backend::Pi(pi) => Some(pi),
-            Backend::Claude(_) => None,
+            Backend::Omp(_) | Backend::Claude(_) => None,
+        }
+    }
+
+    /// The draft's omp session; none for a draft on another backend.
+    pub fn omp(&self) -> Option<&OmpSession> {
+        match &self.backend {
+            Backend::Omp(omp) => Some(omp),
+            Backend::Pi(_) | Backend::Claude(_) => None,
         }
     }
 
     /// Errors for a descriptor [`MetaFile`] would reject, so the store
     /// never writes one it couldn't read back.
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let Backend::Claude(claude) = &self.backend else {
-            return Ok(());
+        let claude = match &self.backend {
+            Backend::Pi(_) => return Ok(()),
+            Backend::Omp(omp) => return omp.validate(),
+            Backend::Claude(claude) => claude,
         };
         if self.settings.selection_model.is_some() {
             return Err("a Claude draft has a pi selection_model".into());
@@ -140,6 +152,10 @@ impl Meta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Backend {
     Pi(PiSession),
+    /// oh-my-pi, which speaks pi's RPC protocol but keeps its own sessions
+    /// and profiles: pi can't open an omp session, so the backend is kept
+    /// per draft.
+    Omp(OmpSession),
     Claude(ClaudeSession),
 }
 
@@ -149,6 +165,16 @@ impl Backend {
     pub fn pi(agent_dir: impl Into<PathBuf>) -> Self {
         Backend::Pi(PiSession {
             agent_dir: agent_dir.into(),
+            session_file: None,
+        })
+    }
+
+    /// An omp backend on the profile at `agent_dir` (named `profile` when
+    /// it is one of omp's named profiles), before its session exists.
+    pub fn omp(agent_dir: impl Into<PathBuf>, profile: Option<String>) -> Self {
+        Backend::Omp(OmpSession {
+            agent_dir: agent_dir.into(),
+            profile,
             session_file: None,
         })
     }
@@ -163,6 +189,49 @@ pub struct PiSession {
     pub agent_dir: PathBuf,
     /// The draft's pi session file, known once the session has been created.
     pub session_file: Option<PathBuf>,
+}
+
+/// A draft's omp session. Stored under `backend` with no `pi_*` keys, so a
+/// build that predates omp fails to read the draft rather than run it on
+/// pi.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OmpSession {
+    /// The omp profile's agent directory, such as `~/.omp/agent` or
+    /// `~/.omp/profiles/<name>/agent`.
+    pub agent_dir: PathBuf,
+    /// The profile's name when it is a named profile (`OMP_PROFILE`); none
+    /// for the default profile or a folder outside omp's profiles, run
+    /// with `PI_CODING_AGENT_DIR` set to `agent_dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The draft's omp session file, known once the session has been
+    /// created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<PathBuf>,
+}
+
+impl OmpSession {
+    fn validate(&self) -> Result<(), String> {
+        if !self.agent_dir.is_absolute() {
+            return Err(format!(
+                "the omp agent_dir {} is not absolute",
+                self.agent_dir.display()
+            ));
+        }
+        if let Some(file) = &self.session_file
+            && !file.is_absolute()
+        {
+            return Err(format!(
+                "the omp session file {} is not absolute",
+                file.display()
+            ));
+        }
+        if self.profile.as_deref().is_some_and(str::is_empty) {
+            return Err("the omp profile name is empty".into());
+        }
+        Ok(())
+    }
 }
 
 /// A draft's Claude Code session. Stored under `backend` with no `pi_*`
@@ -219,6 +288,7 @@ pub struct ClaudeFork {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum BackendFile {
+    Omp(OmpSession),
     Claude(ClaudeSession),
 }
 
@@ -289,7 +359,11 @@ impl TryFrom<MetaFile> for Meta {
                 session_file: session_file.flatten(),
             }),
             (None, _, None) => return Err("missing field `pi_agent_dir`".into()),
+            (Some(BackendFile::Omp(omp)), None, None) => Backend::Omp(omp),
             (Some(BackendFile::Claude(claude)), None, None) => Backend::Claude(claude),
+            (Some(BackendFile::Omp(_)), _, _) => {
+                return Err("an omp draft has pi_session_file or pi_agent_dir".into());
+            }
             (Some(BackendFile::Claude(_)), _, _) => {
                 return Err("a Claude draft has pi_session_file or pi_agent_dir".into());
             }
@@ -320,6 +394,7 @@ impl From<Meta> for MetaFile {
     fn from(meta: Meta) -> Self {
         let (backend, pi_session_file, pi_agent_dir) = match meta.backend {
             Backend::Pi(pi) => (None, Some(pi.session_file), Some(pi.agent_dir)),
+            Backend::Omp(omp) => (Some(BackendFile::Omp(omp)), None, None),
             Backend::Claude(claude) => (Some(BackendFile::Claude(claude)), None, None),
         };
         MetaFile {
@@ -483,6 +558,7 @@ pub struct Source {
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {
     Pi,
+    Omp,
     Claude,
 }
 
@@ -872,5 +948,63 @@ mod tests {
         let pi = meta.pi().unwrap();
         assert_eq!(old.pi_agent_dir, pi.agent_dir);
         assert_eq!(old.pi_session_file, pi.session_file);
+    }
+
+    const OMP_FIXTURE: &str = r#"{
+  "target": "github",
+  "status": "active",
+  "title": "Review reply",
+  "source": {
+    "kind": "omp",
+    "path": "/Users/me/.omp/agent/sessions/x/s.jsonl"
+  },
+  "cwd": "/Users/me/code/app",
+  "backend": {
+    "kind": "omp",
+    "agent_dir": "/Users/me/.omp/profiles/work/agent",
+    "profile": "work",
+    "session_file": "/Users/me/drafts/x/session/s.jsonl"
+  },
+  "settings": {
+    "context_files": true
+  },
+  "created_at": "2026-12-01T10:00:00Z",
+  "updated_at": "2026-12-01T11:30:00Z"
+}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn omp_session_round_trips_and_older_builds_reject_it() {
+        let meta: Meta = serde_json::from_str(OMP_FIXTURE).unwrap();
+        let omp = meta.omp().expect("not omp");
+        assert_eq!(omp.profile.as_deref(), Some("work"));
+        assert_eq!(meta.source.as_ref().unwrap().kind, SourceKind::Omp);
+        assert!(meta.pi().is_none());
+        assert_eq!(serde_json::to_string_pretty(&meta).unwrap(), OMP_FIXTURE);
+
+        let err = serde_json::from_str::<PiOnlyMeta>(OMP_FIXTURE)
+            .err()
+            .expect("an older build read an omp draft");
+        assert!(err.to_string().contains("pi_agent_dir"), "{err}");
+
+        type Edit = fn(&mut serde_json::Value);
+        let cases: &[(&str, Edit)] = &[
+            ("relative agent dir", |v| {
+                v["backend"]["agent_dir"] = ".omp/agent".into()
+            }),
+            ("relative session file", |v| {
+                v["backend"]["session_file"] = "s.jsonl".into()
+            }),
+            ("empty profile", |v| v["backend"]["profile"] = "".into()),
+            ("unknown omp field", |v| v["backend"]["model"] = "x".into()),
+            ("omp with a pi profile", |v| {
+                v["pi_agent_dir"] = "/Users/me/.pi/agent".into()
+            }),
+        ];
+        for (name, edit) in cases {
+            let mut value: serde_json::Value = serde_json::from_str(OMP_FIXTURE).unwrap();
+            edit(&mut value);
+            assert!(parse(value).is_err(), "{name} accepted");
+        }
     }
 }

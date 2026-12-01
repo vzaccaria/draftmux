@@ -32,8 +32,8 @@ use draftmux_agent::quote::{self, Quote};
 use draftmux_agent::transcript::{self, Item, Retry, Target, Tool, Transcript};
 use draftmux_agent::{Agent, Event, Events, History, Prompted, ToolKind};
 use draftmux_claude_rpc::{ClaudeAgent, DraftContext, DraftSession, Record};
-use draftmux_pi_rpc::{LaunchSpec, PiAgent};
-use draftmux_storage::{Backend, ClaudeSession, Draft, PiSession, SourceKind, Store};
+use draftmux_pi_rpc::{Flavor, LaunchSpec, PiAgent};
+use draftmux_storage::{Backend, ClaudeSession, Draft, SourceKind, Store};
 use editor::{Editor, EditorEvent, EditorStyle};
 use futures::{StreamExt, stream};
 use gpui::{
@@ -586,9 +586,26 @@ impl Chat {
         let session = self.sessions.get_mut(id)?;
         let draft = &session.draft;
         let started = match &draft.meta.backend {
-            Backend::Pi(pi) => {
-                pi_agent(draft, pi, env).map(|(agent, events)| (agent, events, None))
-            }
+            Backend::Pi(pi) => pi_agent(
+                draft,
+                env,
+                env.pi(),
+                pi.session_file.as_ref(),
+                &pi.agent_dir,
+                Flavor::Pi,
+            )
+            .map(|(agent, events)| (agent, events, None)),
+            Backend::Omp(omp) => pi_agent(
+                draft,
+                env,
+                env.omp(),
+                omp.session_file.as_ref(),
+                &omp.agent_dir,
+                Flavor::Omp {
+                    profile: omp.profile.clone(),
+                },
+            )
+            .map(|(agent, events)| (agent, events, None)),
             Backend::Claude(claude) => program
                 .unwrap_or_else(|| Err("Claude Code wasn't checked.".into()))
                 .and_then(|program| claude_agent(draft, claude, env, program))
@@ -610,6 +627,13 @@ impl Chat {
                     profile_name: profile_name.into(),
                 }
             }
+            // omp speaks pi's protocol, so its chat is pi's.
+            Backend::Omp(omp) => chat_model::Backend::Pi {
+                profile_name: match &omp.profile {
+                    Some(name) => format!("omp {name}").into(),
+                    None => "omp".into(),
+                },
+            },
             Backend::Claude(_) => chat_model::Backend::Claude,
         };
         session.model = agent.as_ref().ok().map(|agent| {
@@ -726,6 +750,7 @@ impl Chat {
         {
             let source = match source.kind {
                 SourceKind::Pi => "pi",
+                SourceKind::Omp => "omp",
                 SourceKind::Claude => "Claude Code",
             };
             let plural = if earlier == 1 { "" } else { "s" };
@@ -2709,24 +2734,29 @@ enum Incoming {
     Record(Record),
 }
 
+/// The draft's agent on pi or, with [`Flavor::Omp`], on omp: `program` is
+/// the executable found for it, `session_file` the draft's session.
 fn pi_agent(
     draft: &Draft,
-    pi_session: &PiSession,
     env: &Arc<ShellEnv>,
+    program: Result<&Path, shell_env::Missing>,
+    session_file: Option<&PathBuf>,
+    agent_dir: &Path,
+    flavor: Flavor,
 ) -> Result<(Arc<dyn Agent>, Events), String> {
-    let pi = env.pi().map_err(|err| err.to_string())?.to_path_buf();
-    let session_file = pi_session
-        .session_file
-        .clone()
-        .ok_or("This draft has no pi session yet.")?;
+    let program = program.map_err(|err| err.to_string())?.to_path_buf();
+    let session_file = session_file
+        .cloned()
+        .ok_or_else(|| format!("This draft has no {} session yet.", flavor.name()))?;
     let extension = crate::resources::pi_extension().map_err(|err| format!("{err:#}"))?;
     let env = env.clone();
     let spec = LaunchSpec {
-        command: Arc::new(move || env.command(&pi)),
+        command: Arc::new(move || env.command(&program)),
+        flavor,
         session_file,
         extension,
         cwd: draft.meta.cwd.clone(),
-        agent_dir: pi_session.agent_dir.clone(),
+        agent_dir: agent_dir.to_path_buf(),
         draft_path: draft.draft_path(),
         instructions: draft.meta.settings.instructions.clone(),
         summary: summary_message(draft),

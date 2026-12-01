@@ -1572,13 +1572,16 @@ dependencies = [
 name = "draftmux-pi-rpc"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "draftmux-agent",
+ "draftmux-pi-profiles",
  "draftmux-process",
  "futures",
  "libc",
  "serde",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

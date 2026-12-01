@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use std::{fs, io::Write};
 
-use draftmux_pi_rpc::{Agent as PiAgent, AgentEvent, Disposition, Event, LaunchSpec};
+use draftmux_pi_rpc::{Agent as PiAgent, AgentEvent, Disposition, Event, Flavor, LaunchSpec};
 use futures::executor::block_on;
 use serde_json::Value;
 
@@ -199,6 +199,7 @@ fn cache_pi_chat_and_selection_calls_share_it() {
     let extension = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extension/draftmux.ts");
     let spec = LaunchSpec {
         command: Arc::new(|| Command::new("pi")),
+        flavor: Flavor::Pi,
         session_file: session_file.clone(),
         extension: extension.clone(),
         cwd: cwd.clone(),
@@ -215,6 +216,7 @@ fn cache_pi_chat_and_selection_calls_share_it() {
         session_file: session_file.clone(),
     };
     let backend = || Backend::Pi {
+        flavor: Flavor::Pi,
         pi: Command::new("pi"),
         extension: extension.clone(),
         session_file: session_file.clone(),

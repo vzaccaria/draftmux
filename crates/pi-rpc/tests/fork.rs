@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use draftmux_pi_rpc::{ForkSpec, ModelOverride, ThinkingLevel, fork};
+use draftmux_pi_rpc::{Flavor, ForkSpec, ModelOverride, ThinkingLevel, fork};
 
 /// A fork with no warning.
 fn forked(file: PathBuf) -> Result<draftmux_pi_rpc::Forked, String> {
@@ -27,6 +27,7 @@ impl Harness {
         let session_dir = dir.path().join("draft/session");
         std::fs::create_dir_all(&session_dir).unwrap();
         let spec = ForkSpec {
+            flavor: Flavor::Pi,
             source: dir.path().join("source.jsonl"),
             session_dir,
             extension: PathBuf::from("/app/draftmux.ts"),
@@ -226,4 +227,75 @@ fn timeout_names_a_startup_dialog_and_stops_pi() {
     let pid = h.record()["pid"].as_i64().unwrap() as libc::pid_t;
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn omp_forks_on_the_source_model_with_only_the_bundled_extension() {
+    let mut h = Harness::new();
+    h.spec.flavor = Flavor::Omp {
+        profile: Some("work".into()),
+    };
+    std::fs::write(
+        &h.spec.source,
+        r#"{"type":"model_change","id":"1","model":"anthropic/claude-haiku-4-5"}"#,
+    )
+    .unwrap();
+    let file = h.session_file();
+    let script = format!("{GET_STATE}\n{}\n### eof", state(Some(&file)));
+
+    assert_eq!(h.fork(&script), forked(file));
+    let record = h.record();
+    let source = h.spec.source.to_str().unwrap();
+    let session_dir = h.spec.session_dir.to_str().unwrap();
+    assert_eq!(
+        record["args"],
+        serde_json::json!([
+            "--mode",
+            "rpc",
+            "--fork",
+            source,
+            "--session-dir",
+            session_dir,
+            "--model",
+            "anthropic/claude-haiku-4-5",
+            "--no-extensions",
+            "-e",
+            "/app/draftmux.ts"
+        ])
+    );
+    let env = &record["env"];
+    assert_eq!(env["OMP_PROFILE"], "work");
+    assert!(env.get("PI_CODING_AGENT_DIR").is_none());
+    assert_eq!(env["PI_EDIT_VARIANT"], "replace");
+    assert_eq!(env["DRAFTMUX_MODE"], "draft");
+}
+
+#[test]
+fn failed_omp_fork_leaves_no_session_behind() {
+    let mut h = Harness::new();
+    h.spec.flavor = Flavor::Omp { profile: None };
+    // A session from before stays.
+    let earlier = h.session_file();
+    let orphan = h.spec.session_dir.join("orphan.jsonl");
+    let lock = h.spec.session_dir.join(".orphan.jsonl.lock.os");
+    let record = h.record_path();
+    // omp writes the fork, then exits before answering.
+    let writer = {
+        let (orphan, lock) = (orphan.clone(), lock.clone());
+        std::thread::spawn(move || {
+            while !record.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::write(&orphan, "{}\n").unwrap();
+            std::fs::write(&lock, "").unwrap();
+        })
+    };
+    let script = "### sleep 500\n### stderr Error: model not found\n### exit 1";
+
+    let err = h.fork(script).unwrap_err();
+    writer.join().unwrap();
+    assert!(err.contains("omp exited before answering"), "{err}");
+    assert!(!orphan.exists());
+    assert!(!lock.exists());
+    assert!(earlier.exists());
 }

@@ -1,4 +1,5 @@
-//! Client and process manager for `pi --mode rpc`.
+//! Client and process manager for `pi --mode rpc`, and for oh-my-pi
+//! (`omp`), which speaks the same protocol ([`Flavor`]).
 //!
 //! Each draft owns one pi process, driven through [`Agent`]: JSONL commands
 //! on stdin, replies and events on stdout. The process starts when the
@@ -23,9 +24,12 @@ mod connection;
 mod contract;
 mod fork;
 mod images;
+pub mod omp;
 mod protocol;
 
-pub use agent::{Agent, AgentEvent, CommandFactory, Error, LaunchSpec, long_cache_retention};
+pub use agent::{
+    Agent, AgentEvent, CommandFactory, Error, Flavor, LaunchSpec, long_cache_retention,
+};
 pub use contract::PiAgent;
 pub use fork::{ForkSpec, Forked, ModelOverride, fork};
 pub use protocol::{AssistantDelta, Disposition, Event, Model, State, ThinkingLevel};

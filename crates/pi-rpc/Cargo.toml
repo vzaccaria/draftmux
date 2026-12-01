@@ -6,11 +6,14 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["now"] }
 draftmux-agent = { path = "../agent" }
+draftmux-pi-profiles = { path = "../pi-profiles" }
 draftmux-process = { path = "../process" }
 futures = "0.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+uuid = { version = "1.29.1", features = ["v7"] }
 
 # Scripted stand-in for pi used by the integration tests.
 [[bin]]

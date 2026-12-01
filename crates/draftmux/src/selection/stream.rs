@@ -1,5 +1,5 @@
 //! Complete-option previews from the agent's one-shot JSON event stream:
-//! pi's events, or Claude Code's stream-json frames.
+//! pi's or omp's events, or Claude Code's stream-json frames.
 
 use std::time::Instant;
 
@@ -12,6 +12,8 @@ const MAX_BYTES: usize = 1024 * 1024;
 pub(crate) enum Agent {
     #[default]
     Pi,
+    /// oh-my-pi, whose events are pi's but end with `agent_end`.
+    Omp,
     Claude,
 }
 
@@ -20,7 +22,16 @@ impl Agent {
     pub fn of(backend: &draftmux_storage::Backend) -> Self {
         match backend {
             draftmux_storage::Backend::Pi(_) => Agent::Pi,
+            draftmux_storage::Backend::Omp(_) => Agent::Omp,
             draftmux_storage::Backend::Claude(_) => Agent::Claude,
+        }
+    }
+
+    /// The agent a process of `flavor` runs.
+    pub fn of_flavor(flavor: &draftmux_pi_rpc::Flavor) -> Self {
+        match flavor {
+            draftmux_pi_rpc::Flavor::Pi => Agent::Pi,
+            draftmux_pi_rpc::Flavor::Omp { .. } => Agent::Omp,
         }
     }
 
@@ -28,6 +39,7 @@ impl Agent {
     pub fn name(self) -> &'static str {
         match self {
             Agent::Pi => "pi",
+            Agent::Omp => "omp",
             Agent::Claude => "Claude Code",
         }
     }
@@ -114,7 +126,7 @@ impl Stream {
                     .map_err(|_| format!("{name} printed an invalid selection event"))?;
                 self.line.clear();
                 match self.agent {
-                    Agent::Pi => self.event(event, preview)?,
+                    Agent::Pi | Agent::Omp => self.event(event, preview)?,
                     Agent::Claude => self.claude_event(&event, preview)?,
                 }
             }
@@ -236,6 +248,7 @@ impl Stream {
     }
 
     fn event(&mut self, event: Value, preview: &mut impl FnMut(Vec<String>)) -> Result<(), String> {
+        let name = self.agent.name();
         match event["type"].as_str() {
             Some("message_start") if event["message"]["role"] == "assistant" => {
                 self.reset(preview);
@@ -251,7 +264,7 @@ impl Stream {
                     Some("text_delta") => {
                         let text = delta["delta"]
                             .as_str()
-                            .ok_or("pi sent an invalid text delta")?;
+                            .ok_or_else(|| format!("{name} sent an invalid text delta"))?;
                         self.text(text, preview)?;
                     }
                     _ => {}
@@ -275,9 +288,9 @@ impl Stream {
                     self.parse(&text)
                 } else {
                     Err(match message["stopReason"].as_str() {
-                        Some("length") => "pi's selection reply was truncated".into(),
-                        Some("aborted") => "pi's selection request was cancelled".into(),
-                        _ => "pi couldn't finish the selection request".into(),
+                        Some("length") => format!("{name}'s selection reply was truncated"),
+                        Some("aborted") => format!("{name}'s selection request was cancelled"),
+                        _ => format!("{name} couldn't finish the selection request"),
                     })
                 };
                 self.publish(result.as_ref().cloned().unwrap_or_default(), preview);
@@ -287,8 +300,18 @@ impl Stream {
                 self.settled = event["aborted"] == false;
                 if !self.settled {
                     self.publish(Vec::new(), preview);
-                    self.result = Some(Err("pi's selection request was cancelled".into()));
+                    self.result = Some(Err(format!("{name}'s selection request was cancelled")));
                 }
+            }
+            // omp prints no `agent_settled` in print mode: its run is over
+            // with an `agent_end` it won't retry after. An aborted reply
+            // already failed at its `message_end`.
+            Some("agent_end")
+                if self.agent == Agent::Omp
+                    && event["isTerminal"] != false
+                    && event["willRetry"] != true =>
+            {
+                self.settled = true;
             }
             _ => {}
         }
@@ -491,6 +514,40 @@ mod tests {
         let mut stream = Stream::default();
         stream.feed(b"{", &mut |_| {}).unwrap();
         assert!(stream.finish().is_err());
+    }
+
+    /// omp's print mode ends with `agent_end`, and pi's doesn't settle with
+    /// it.
+    #[test]
+    fn omp_replies_end_with_agent_end() {
+        let agent_end = json!({"type":"agent_end","messages":[],"isTerminal":true,"yielded":true});
+        let mut stream = Stream::new(Agent::Omp, Format::Text);
+        let mut updates = Vec::new();
+        send(
+            &mut stream,
+            json!({"type":"session","version":3}),
+            &mut updates,
+        );
+        send(&mut stream, delta("leaps."), &mut updates);
+        send(&mut stream, end("leaps.", "stop"), &mut updates);
+        send(&mut stream, agent_end.clone(), &mut updates);
+        assert_eq!(stream.finish().unwrap(), ["leaps."]);
+
+        let mut stream = Stream::new(Agent::Omp, Format::Text);
+        send(&mut stream, end("lea", "aborted"), &mut updates);
+        send(&mut stream, agent_end.clone(), &mut updates);
+        assert_eq!(
+            stream.finish().unwrap_err(),
+            "omp's selection request was cancelled"
+        );
+
+        let mut stream = Stream::new(Agent::Pi, Format::Text);
+        send(&mut stream, end("leaps.", "stop"), &mut updates);
+        send(&mut stream, agent_end, &mut updates);
+        assert_eq!(
+            stream.finish().unwrap_err(),
+            "pi didn't finish the selection request"
+        );
     }
 
     #[test]

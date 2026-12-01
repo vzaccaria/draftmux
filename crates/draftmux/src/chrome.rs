@@ -1165,9 +1165,12 @@ impl Chrome {
         else {
             return;
         };
+        // An omp draft moves to Claude Code, as a pi draft does.
         let kind = match draft.meta.backend {
             draftmux_storage::Backend::Claude(_) => edit::AgentKind::Pi,
-            draftmux_storage::Backend::Pi(_) => edit::AgentKind::Claude,
+            draftmux_storage::Backend::Pi(_) | draftmux_storage::Backend::Omp(_) => {
+                edit::AgentKind::Claude
+            }
         };
         let Some(home) = std::env::home_dir() else {
             self.show_error("Couldn't switch agents: no home directory", cx);

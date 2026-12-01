@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use draftmux_pi_rpc::{Agent, AgentEvent, Disposition, Event, LaunchSpec};
+use draftmux_pi_rpc::{Agent, AgentEvent, Disposition, Event, Flavor, LaunchSpec};
 use futures::executor::block_on;
 
 #[test]
@@ -34,6 +34,7 @@ fn prompt_round_trip() {
 
     let spec = LaunchSpec {
         command: Arc::new(move || Command::new(&pi)),
+        flavor: Flavor::Pi,
         session_file: session_file.clone(),
         extension: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extension/draftmux.ts"),
         cwd: dir.path().to_path_buf(),
@@ -122,6 +123,7 @@ fn compaction_keeps_the_target_and_the_facts() {
     std::fs::write(dir.path().join("meta.json"), r#"{"target":"slack"}"#).unwrap();
     let spec = LaunchSpec {
         command: Arc::new(move || Command::new(&pi)),
+        flavor: Flavor::Pi,
         session_file: dir.path().join("session/session.jsonl"),
         extension: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extension/draftmux.ts"),
         cwd: dir.path().to_path_buf(),
@@ -205,4 +207,113 @@ fn compaction_keeps_the_target_and_the_facts() {
     for word in ["Slack", "Odile", "KESTREL"] {
         assert!(reply.contains(word), "{word} survived compaction: {reply}");
     }
+}
+
+/// The real omp: a draft's chat starts on a new session, switches to a
+/// cheap model and gets a reply through the bundled extension, then the
+/// session forks as a handoff forks an omp source.
+///
+/// ```sh
+/// cargo test -p draftmux-pi-rpc --test smoke omp_chat_and_fork -- --ignored --exact
+/// ```
+///
+/// Uses `omp` from `PATH` (or `OMP_BIN`), the default omp profile
+/// (`~/.omp/agent`) and `OMP_SMOKE_MODEL` (default
+/// `anthropic/claude-haiku-4-5`).
+#[test]
+#[ignore = "runs the real omp and calls a model"]
+fn omp_chat_and_fork() {
+    let omp = std::env::var_os("OMP_BIN").map_or_else(|| PathBuf::from("omp"), PathBuf::from);
+    let agent_dir = std::env::home_dir().unwrap().join(".omp/agent");
+    let model =
+        std::env::var("OMP_SMOKE_MODEL").unwrap_or_else(|_| "anthropic/claude-haiku-4-5".into());
+    let (provider, model_id) = model.split_once('/').expect("provider/id");
+    let dir = tempfile::tempdir().unwrap();
+    let draft_path = dir.path().join("draft.md");
+    std::fs::write(&draft_path, "Hello world.\n").unwrap();
+    std::fs::write(dir.path().join("meta.json"), r#"{"target":"slack"}"#).unwrap();
+    let session_file = dir.path().join("session/session.jsonl");
+    let extension = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extension/draftmux.ts");
+
+    let command = omp.clone();
+    let spec = LaunchSpec {
+        command: Arc::new(move || Command::new(&command)),
+        flavor: Flavor::Omp { profile: None },
+        session_file: session_file.clone(),
+        extension: extension.clone(),
+        cwd: dir.path().to_path_buf(),
+        agent_dir: agent_dir.clone(),
+        draft_path: draft_path.clone(),
+        instructions: None,
+        summary: None,
+        context_files: false,
+    };
+    let (agent, mut events) = Agent::new(spec, Duration::from_secs(60), Duration::from_secs(120));
+    let state = block_on(agent.switch_model(provider.into(), model_id.into())).expect("set_model");
+    assert_eq!(
+        state
+            .model
+            .as_ref()
+            .map(|m| (m.provider.as_str(), m.id.as_str())),
+        Some((provider, model_id))
+    );
+    assert_eq!(state.session_file.as_deref(), Some(session_file.as_path()));
+    let disposition = block_on(
+        agent.prompt("Reply with exactly the word pong. Don't use tools or edit the draft.".into()),
+    );
+    assert_eq!(disposition, Ok(Disposition::Started));
+
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let (mut trust, mut reply) = (None, None);
+    loop {
+        assert!(Instant::now() < deadline, "no settle in time");
+        let Ok(event) = events.try_recv() else {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        match event {
+            AgentEvent::Crashed { error, .. } => panic!("omp crashed: {error}"),
+            AgentEvent::Pi(Event::Status { key, text }) if key == "draftmux.trust" => trust = text,
+            AgentEvent::Pi(Event::MessageEnd { message }) if message["role"] == "assistant" => {
+                reply = Some(message)
+            }
+            AgentEvent::Pi(Event::AgentSettled { aborted }) => {
+                assert!(!aborted);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let reply = reply.expect("an assistant message");
+    assert_eq!(reply["stopReason"], "stop", "{reply}");
+    assert!(matches!(trust.as_deref(), Some("trusted" | "untrusted")));
+    agent.stop();
+    drop(agent);
+    // The switch is in the session, so the next start passes it.
+    assert_eq!(
+        draftmux_pi_rpc::omp::session_model(&session_file).as_deref(),
+        Some(model.as_str())
+    );
+
+    let fork_dir = dir.path().join("fork");
+    std::fs::create_dir(&fork_dir).unwrap();
+    let forked = draftmux_pi_rpc::fork(
+        Command::new(&omp),
+        &draftmux_pi_rpc::ForkSpec {
+            flavor: Flavor::Omp { profile: None },
+            source: session_file.clone(),
+            session_dir: fork_dir.clone(),
+            extension,
+            cwd: dir.path().to_path_buf(),
+            agent_dir,
+            draft_path,
+            model: None,
+            timeout: Duration::from_secs(60),
+        },
+    )
+    .expect("fork");
+    assert_eq!(forked.warning, None);
+    assert_eq!(forked.session_file.parent(), Some(fork_dir.as_path()));
+    let copy = std::fs::read_to_string(&forked.session_file).unwrap();
+    assert!(copy.contains("pong"), "the fork has the conversation");
 }

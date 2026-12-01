@@ -1,5 +1,7 @@
 //! Wire types for `pi --mode rpc`, as emitted by pi 1.5.0
-//! (`packages/coding-agent/src/modes/rpc/rpc-types.ts`, `json-event.ts`).
+//! (`packages/coding-agent/src/modes/rpc/rpc-types.ts`, `json-event.ts`),
+//! and by oh-my-pi (`omp`) 19, which speaks the same protocol with a few
+//! records of its own.
 //!
 //! Only the parts Draftmux uses are typed; unknown fields are ignored and
 //! unknown event types decode to [`Event::Other`].
@@ -118,7 +120,12 @@ pub enum Disposition {
 #[serde(rename_all = "camelCase")]
 pub struct State {
     pub model: Option<Model>,
-    pub thinking_level: ThinkingLevel,
+    /// omp leaves it out for a model that doesn't reason.
+    #[serde(default)]
+    pub thinking_level: Option<ThinkingLevel>,
+    /// The level omp was asked for, which can be `auto`; pi has none.
+    #[serde(default)]
+    pub configured_thinking_level: Option<String>,
     pub is_streaming: bool,
     pub session_file: Option<PathBuf>,
 }
@@ -230,9 +237,26 @@ pub enum Event {
         is_error: bool,
         duration_ms: Option<u64>,
     },
+    /// pi names the level `level`; omp names it `thinkingLevel`, leaves it
+    /// out for a model that doesn't reason, and adds the level it was asked
+    /// for as `configured`.
     ThinkingLevelChanged {
-        level: ThinkingLevel,
+        #[serde(default, alias = "thinkingLevel")]
+        level: Option<ThinkingLevel>,
+        #[serde(default)]
+        configured: Option<String>,
     },
+    /// omp's outcome of the prompt sent with `id`, once its run is over.
+    /// `agent_invoked` is false for a prompt it handled without a run;
+    /// `status` is `completed` or `aborted`, among others.
+    PromptResult {
+        id: Option<String>,
+        agent_invoked: bool,
+        status: Option<String>,
+    },
+    /// omp's end of a run, after `prompt_result`. The agent reports it as
+    /// [`Event::AgentSettled`].
+    SessionSettled,
     AutoRetryStart {
         attempt: u32,
         max_attempts: u32,
@@ -292,14 +316,14 @@ pub enum Event {
 }
 
 impl Event {
-    /// A successful `edit` or `write`. The bundled extension blocks every
-    /// other target, so this changed `draft.md` and the editor should
-    /// reload it.
+    /// A successful `edit` or `write`, or omp's `ast_edit`. The bundled
+    /// extension blocks every other target, so this changed `draft.md` and
+    /// the editor should reload it.
     pub fn is_draft_write(&self) -> bool {
         matches!(
             self,
             Event::ToolExecutionEnd { tool_name, is_error: false, .. }
-                if tool_name == "edit" || tool_name == "write"
+                if matches!(tool_name.as_str(), "edit" | "write" | "ast_edit")
         )
     }
 }
@@ -571,6 +595,7 @@ mod tests {
         };
         assert!(end("edit", false).is_draft_write());
         assert!(end("write", false).is_draft_write());
+        assert!(end("ast_edit", false).is_draft_write());
         assert!(!end("edit", true).is_draft_write());
         assert!(!end("bash", false).is_draft_write());
     }
@@ -586,6 +611,91 @@ mod tests {
             parse_line(delta).unwrap(),
             Incoming::Event(Event::MessageUpdate(AssistantDelta::Other))
         ));
+    }
+
+    fn event(line: &str) -> Event {
+        match parse_line(line).unwrap() {
+            Incoming::Event(event) => event,
+            other => panic!("not an event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn omp_records() {
+        // Records only omp prints, which the chat doesn't show.
+        for (line, kind) in [
+            (
+                r#"{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1,2]}"#,
+                "ready",
+            ),
+            (
+                r#"{"type":"available_commands_update","commands":[{"name":"security"}]}"#,
+                "available_commands_update",
+            ),
+            (r#"{"type":"model_changed"}"#, "model_changed"),
+            (r#"{"type":"notice","message":"x"}"#, "notice"),
+            (
+                r#"{"type":"extension_ui_request","id":"w","method":"setWidget","widgetKey":"autoresearch"}"#,
+                "setWidget",
+            ),
+        ] {
+            assert_eq!(event(line), Event::Other(kind.into()), "{line}");
+        }
+        assert_eq!(
+            event(r#"{"type":"thinking_level_changed","thinkingLevel":"low","configured":"low"}"#),
+            Event::ThinkingLevelChanged {
+                level: Some(ThinkingLevel::Low),
+                configured: Some("low".into()),
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"thinking_level_changed"}"#),
+            Event::ThinkingLevelChanged {
+                level: None,
+                configured: None,
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"thinking_level_changed","level":"high"}"#),
+            Event::ThinkingLevelChanged {
+                level: Some(ThinkingLevel::High),
+                configured: None,
+            }
+        );
+        assert_eq!(
+            event(
+                r#"{"type":"prompt_result","id":"3","agentInvoked":true,"status":"aborted","sessionSettled":true}"#
+            ),
+            Event::PromptResult {
+                id: Some("3".into()),
+                agent_invoked: true,
+                status: Some("aborted".into()),
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"session_settled"}"#),
+            Event::SessionSettled
+        );
+        assert_eq!(
+            event(r#"{"type":"agent_end","messages":[],"isTerminal":true,"yielded":true}"#),
+            Event::AgentEnd { will_retry: false }
+        );
+    }
+
+    #[test]
+    fn omp_state() {
+        let state: State = serde_json::from_str(
+            r#"{"model":null,"configuredThinkingLevel":"auto","isStreaming":false,"sessionFile":"/s.jsonl","sessionId":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(state.thinking_level, None);
+        assert_eq!(state.configured_thinking_level.as_deref(), Some("auto"));
+        let state: State = serde_json::from_str(
+            r#"{"thinkingLevel":"high","configuredThinkingLevel":"high","isStreaming":true}"#,
+        )
+        .unwrap();
+        assert_eq!(state.thinking_level, Some(ThinkingLevel::High));
+        assert!(state.is_streaming);
     }
 
     #[test]

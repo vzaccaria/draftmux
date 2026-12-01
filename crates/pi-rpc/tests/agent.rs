@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use draftmux_pi_rpc::{
-    Agent, AgentEvent, AssistantDelta, Disposition, Error, Event, LaunchSpec, ThinkingLevel,
+    Agent, AgentEvent, AssistantDelta, Disposition, Error, Event, Flavor, LaunchSpec, ThinkingLevel,
 };
 use futures::channel::mpsc::{TryRecvError, UnboundedReceiver};
 use futures::executor::block_on;
@@ -70,6 +70,7 @@ impl Harness {
         });
         let spec = LaunchSpec {
             command,
+            flavor: Flavor::Pi,
             session_file: dir.path().join("session.jsonl"),
             extension: PathBuf::from("/app/draftmux.ts"),
             cwd: dir.path().to_path_buf(),
@@ -361,7 +362,8 @@ fn abort_and_model_commands_from_recording() {
     assert_eq!(
         h.next(),
         AgentEvent::Pi(Event::ThinkingLevelChanged {
-            level: ThinkingLevel::Low
+            level: Some(ThinkingLevel::Low),
+            configured: None,
         })
     );
     assert_eq!(
@@ -380,7 +382,7 @@ fn get_state() {
         STATE.replace(r#""id":"1""#, r#""id":"2""#)
     ))]);
     let state = block_on(h.agent.get_state()).unwrap();
-    assert_eq!(state.thinking_level, ThinkingLevel::Medium);
+    assert_eq!(state.thinking_level, Some(ThinkingLevel::Medium));
     assert!(state.model.is_none());
 }
 
@@ -401,7 +403,7 @@ fn switch_model_reads_state_back() {
     ))]);
     let state = block_on(h.agent.switch_model("p".into(), "m1".into())).unwrap();
     assert_eq!(state.model.unwrap().id, "m1");
-    assert_eq!(state.thinking_level, ThinkingLevel::High);
+    assert_eq!(state.thinking_level, Some(ThinkingLevel::High));
 }
 
 /// A thinking change reports the level pi clamped it to, from the
@@ -423,7 +425,7 @@ fn thinking_levels_and_change() {
         [ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::High]
     );
     let state = block_on(h.agent.change_thinking_level(ThinkingLevel::Max)).unwrap();
-    assert_eq!(state.thinking_level, ThinkingLevel::High);
+    assert_eq!(state.thinking_level, Some(ThinkingLevel::High));
 }
 
 /// Switching drafts while the switch is in flight stops pi once it
@@ -519,7 +521,7 @@ fn idle_stop() {
     let Some(AgentEvent::Ready(state)) = ready.last() else {
         unreachable!()
     };
-    assert_eq!(state.thinking_level, ThinkingLevel::Medium);
+    assert_eq!(state.thinking_level, Some(ThinkingLevel::Medium));
     assert!(!h.saw_eof(0));
     wait_for(|| h.saw_eof(0));
     assert!(started.elapsed() >= Duration::from_millis(250));
@@ -821,4 +823,51 @@ fn a_run_suspends_deadlines() {
     let prompt = h.agent.prompt("/cmd".into());
     assert_eq!(h.next(), AgentEvent::Pi(Event::AgentStart));
     assert_eq!(block_on(prompt), Ok(Disposition::Handled));
+}
+
+/// omp answers a prompt without a disposition and ends its run with
+/// `prompt_result` and `session_settled` rather than `agent_settled`.
+#[test]
+fn omp_runs_settle_with_their_prompt_result() {
+    let steps = [
+        r#">>> {"id":"p","type":"prompt","message":"hi"}"#,
+        r#"{"id":"p","type":"response","command":"prompt","success":true}"#,
+        r#"{"type":"agent_start"}"#,
+        r#"{"type":"agent_end","messages":[],"isTerminal":true,"yielded":true}"#,
+        r#"{"type":"prompt_result","id":"2","agentInvoked":true,"status":"aborted","sessionSettled":true}"#,
+        r#"{"type":"session_settled"}"#,
+        // A prompt omp handles without a run.
+        r#">>> {"id":"q","type":"prompt","message":"/cmd"}"#,
+        r#"{"id":"q","type":"response","command":"prompt","success":true}"#,
+        r#"{"type":"prompt_result","id":"3","agentInvoked":false,"status":"completed","sessionSettled":true}"#,
+        r#"{"type":"session_settled"}"#,
+        "### eof",
+    ];
+    let mut h = Harness::with_spec(&[&script(&steps.join("\n"))], IDLE, REQUEST, |spec| {
+        spec.flavor = Flavor::Omp { profile: None };
+    });
+    assert_eq!(
+        block_on(h.agent.prompt("hi".into())),
+        Ok(Disposition::Started)
+    );
+    assert_eq!(
+        h.until_settled().last(),
+        Some(&AgentEvent::Pi(Event::AgentSettled { aborted: true }))
+    );
+    assert_eq!(
+        block_on(h.agent.prompt("/cmd".into())),
+        Ok(Disposition::Started)
+    );
+    assert_eq!(
+        h.until_settled().last(),
+        Some(&AgentEvent::Pi(Event::AgentSettled { aborted: false }))
+    );
+    // Nothing is in flight, so omp stops at once.
+    h.agent.blur();
+    wait_for(|| h.saw_eof(0));
+    assert!(
+        std::fs::read_to_string(h.dir.path().join("session.jsonl"))
+            .unwrap()
+            .contains(r#""type":"session""#)
+    );
 }

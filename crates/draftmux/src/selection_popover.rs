@@ -63,6 +63,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use draftmux_pi_rpc::Flavor;
 use draftmux_storage::{Backend, Draft, Store, Target};
 use editor::{Editor, EditorEvent, EditorStyle, TrackedId};
 use gpui::{
@@ -802,7 +803,7 @@ impl SelectionPopover {
     }
 
     /// Whether a draft is focused that selection calls can fork: any
-    /// Claude draft, and a pi draft with a session.
+    /// Claude draft, and a pi or omp draft with a session.
     fn available(&self, cx: &App) -> bool {
         !self.editor.read(cx).is_read_only()
             && self
@@ -810,6 +811,7 @@ impl SelectionPopover {
                 .as_ref()
                 .is_some_and(|draft| match &draft.meta.backend {
                     Backend::Pi(pi) => pi.session_file.is_some(),
+                    Backend::Omp(omp) => omp.session_file.is_some(),
                     Backend::Claude(_) => true,
                 })
     }
@@ -1469,6 +1471,7 @@ impl SelectionPopover {
         let env = ShellEnv::global(cx).ok_or("Reading the login shell environment…")?;
         let backend = match &meta.backend {
             Backend::Pi(pi) => SelectionBackend::Pi {
+                flavor: Flavor::Pi,
                 pi: env.command(env.pi().map_err(|err| err.to_string())?),
                 extension: resources::pi_extension().map_err(|err| format!("{err:#}"))?,
                 session_file: pi
@@ -1476,6 +1479,18 @@ impl SelectionPopover {
                     .clone()
                     .ok_or("This draft has no pi session yet.")?,
                 agent_dir: pi.agent_dir.clone(),
+            },
+            Backend::Omp(omp) => SelectionBackend::Pi {
+                flavor: Flavor::Omp {
+                    profile: omp.profile.clone(),
+                },
+                pi: env.command(env.omp().map_err(|err| err.to_string())?),
+                extension: resources::pi_extension().map_err(|err| format!("{err:#}"))?,
+                session_file: omp
+                    .session_file
+                    .clone()
+                    .ok_or("This draft has no omp session yet.")?,
+                agent_dir: omp.agent_dir.clone(),
             },
             Backend::Claude(claude) => SelectionBackend::Claude {
                 program: env.claude().map_err(|err| err.to_string())?.to_path_buf(),

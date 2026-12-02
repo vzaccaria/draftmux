@@ -19,15 +19,17 @@ All run locally on the user's Mac (macOS only; Linux/Windows out of scope).
   1. Scoped tests of every crate touched since the last tag:
      `cargo test -j 2 -p <crate> [--lib | --test <name>]` (never workspace-wide).
   2. `just clippy` (zero warnings).
-  3. Real-agent smoke: omp chat, fork and selection call on a draft; pi chat
-     not regressed (`-- --ignored` smokes once per change).
+  3. Real-agent smoke on omp only: chat and fork
+     (`cargo test -j 2 -p draftmux-pi-rpc --test smoke omp_ -- --ignored`),
+     plus one selection call on an omp draft in the dev app. pi and Claude
+     Code smokes and prompt cache checks are not part of the gate.
 - final gate: rc gate on the final commit, plus no open bug beads labelled
   for the release.
 - Reported only: `just check-fast-readonly` findings already fixed by hooks.
 
 ## Evidence
 Gate bead notes record: commit sha, commands run with pass/fail counts,
-smoke outcome per agent (omp/pi, model used), `shasum -a 256` of the built
+smoke outcome (omp, model used), `shasum -a 256` of the built
 `Draftmux.app/Contents/MacOS/draftmux`.
 
 ## Artifacts at the tag

@@ -38,6 +38,9 @@ explicitly asked:
 - PM state lives in `pm/` (`readme.md`, `state.md`), managed by the `pm`
   skill. Commit locally; publish (`bd dolt push`, `git push`) only via
   `pm sync` or when asked.
+- Fork-local override of Validation above: real-agent smokes and prompt
+  cache checks run on omp only; pi and Claude Code ones are optional and
+  never block a release (see `pm/release-policy.md`).
 - Target platform is macOS only; ignore Linux/Windows scripts and recipes.
 - Releases follow `pm/release-policy.md`: tags `vz-v*` only, never `v*`;
   no bead IDs in commit messages (at most a `Refs:` trailer).

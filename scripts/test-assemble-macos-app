@@ -68,8 +68,15 @@ reject "$tmp/missing" 1.2.3 "$tmp/out2"
 reject "$tmp/draftmux" 1.2.3 "$tmp/missing"
 mkdir "$tmp/out2"
 reject "$tmp/draftmux" v1.2.3 "$tmp/out2"
-reject "$tmp/draftmux" 1.2.3-rc.1 "$tmp/out2"
+reject "$tmp/draftmux" 1.2.3-rc+1 "$tmp/out2"
 reject "$tmp/draftmux" 1.2 "$tmp/out2"
 reject "$tmp/draftmux" 1.2.3
 [[ ! -e $tmp/out2/Draftmux.app ]] || fail "rejected assembly left a bundle"
-echo "ok: bundle assembled with macos/Info.plist, version, icon and pi extension; existing bundle, missing input, missing output and invalid versions rejected"
+
+# A prerelease bundles with its MAJOR.MINOR.PATCH, the only form macOS takes.
+mkdir "$tmp/rc"
+app="$tmp/rc/Draftmux.app"
+"$assemble" "$tmp/draftmux" 1.2.3-rc.1 "$tmp/rc" >/dev/null || fail "prerelease rejected"
+[[ $(plist_value CFBundleShortVersionString) == 1.2.3 ]] || fail "prerelease CFBundleShortVersionString"
+[[ $(plist_value CFBundleVersion) == 1.2.3 ]] || fail "prerelease CFBundleVersion"
+echo "ok: bundle assembled with macos/Info.plist, version, icon and pi extension; prerelease bundled as MAJOR.MINOR.PATCH; existing bundle, missing input, missing output and invalid versions rejected"

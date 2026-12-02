@@ -19,10 +19,13 @@ if [[ ! -f $binary ]]; then
   echo "binary not found: $binary" >&2
   exit 2
 fi
-if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "version must be MAJOR.MINOR.PATCH: $version" >&2
+# A prerelease such as 1.0.0-rc.1 is accepted; the bundle keys get its
+# MAJOR.MINOR.PATCH, the only form macOS accepts there.
+if [[ ! $version =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.]+)?$ ]]; then
+  echo "version must be MAJOR.MINOR.PATCH[-PRERELEASE]: $version" >&2
   exit 2
 fi
+bundle_version=${BASH_REMATCH[1]}
 if [[ ! -d $output_dir ]]; then
   echo "output directory not found: $output_dir" >&2
   exit 2
@@ -39,8 +42,8 @@ mkdir -p "$contents/MacOS" "$contents/Resources/pi-extension"
 cp "$binary" "$contents/MacOS/draftmux"
 chmod 755 "$contents/MacOS/draftmux"
 cp "$root/macos/Info.plist" "$contents/Info.plist"
-plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
-plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
+plutil -insert CFBundleShortVersionString -string "$bundle_version" "$contents/Info.plist"
+plutil -insert CFBundleVersion -string "$bundle_version" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" >/dev/null
 cp "$root/pi-extension/draftmux.ts" "$contents/Resources/pi-extension/"
 

@@ -6,7 +6,7 @@ Updated: 2026-12-02
 
 Active (children + detail in bd; run `bd show <id>`):
 
-(none: rc.1 released; next epic is 1.0.0 final, created after rc use.)
+1. `dmx-5ym` — Draftmux 1.0.0-rc.2. Detail: `/pm release view`.
 
 Parked: `dmx-qwl` upstream sync procedure · 1.0.0 final (declared in
 releases.json; gate = rc gate + no open bug beads).

@@ -17,6 +17,20 @@
       }
     },
     {
+      "version": "1.0.0-rc.2",
+      "stage": "rc",
+      "line": "main",
+      "gate": {
+        "description": "Scoped tests of touched crates, clippy clean, real-agent smoke on omp only: chat/fork (smoke) and one selection call in the dev app",
+        "commands": [
+          "cargo test -j 2 -p <touched crate> [--lib | --test <name>]",
+          "just clippy",
+          "cargo test -j 2 -p draftmux-pi-rpc --test smoke omp_ -- --ignored"
+        ],
+        "runs_on": "local"
+      }
+    },
+    {
       "version": "1.0.0",
       "stage": "final",
       "line": "main",

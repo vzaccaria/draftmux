@@ -586,6 +586,9 @@ pub(crate) fn syntax(target: Target) -> &'static str {
         Target::Rich => {
             "Markdown, pasted as rich text into an email or document (headings, bold, italic, links, lists, quotes, code and tables carry over; no raw HTML, alerts or @mentions; no subject line)"
         }
+        Target::Letterbox => {
+            "Markdown for an email that will be sent from Letterbox, rendered with Letterbox's stylesheet (headings, bold, italic, links, lists, quotes, code and tables carry over; no raw HTML, alerts or @mentions; no subject line)"
+        }
         Target::Plain => {
             "plain text, such as an email body (no Markdown syntax such as **bold**, # headings, backticks, [text](url) links or tables; write URLs in full; no subject line)"
         }

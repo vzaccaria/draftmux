@@ -50,7 +50,7 @@ fn outline(target: Target) -> &'static [Block] {
             List(&[0.66, 0.72, 0.51]),
         ],
         // Mostly email: a greeting, paragraphs, a sign-off.
-        Target::Rich => &[
+        Target::Rich | Target::Letterbox => &[
             Paragraph(&[0.16]),
             Paragraph(&[0.96, 0.93, 0.61]),
             Paragraph(&[0.92, 0.97, 0.89, 0.34]),
@@ -69,6 +69,8 @@ fn block_gap(target: Target, style: &MarkupStyle) -> Pixels {
         Target::Slack => px(8.),
         // Mail's paragraph margins collapse to one line.
         Target::Rich => style.text_size * style.line_height,
+        // The stylesheet's 12px below each paragraph.
+        Target::Letterbox => style.block_gap,
     }
 }
 

@@ -39,6 +39,8 @@ use crate::theme::Palette;
 pub struct MarkupStyle {
     /// The platform's page background behind the body.
     pub background: Hsla,
+    /// The widest the body grows; `None` fills the preview.
+    pub max_width: Option<Pixels>,
     pub font_family: SharedString,
     pub mono_family: SharedString,
     pub text_size: Pixels,
@@ -91,7 +93,8 @@ pub struct MarkupStyle {
     pub code_background: Hsla,
     pub code_text_size: Pixels,
     pub code_line_height: f32,
-    pub code_padding: Pixels,
+    /// Horizontal and vertical padding of a code block.
+    pub code_padding: (Pixels, Pixels),
     pub code_border: Option<Hsla>,
     /// Wrap long code lines instead of scrolling them sideways.
     pub code_wraps: bool,
@@ -110,6 +113,8 @@ pub struct MarkupStyle {
     /// repeating deeper down.
     pub numbering: [Numbering; 3],
     pub table_stripe: Hsla,
+    /// Behind the header row; `None` leaves it unshaded.
+    pub table_header_background: Option<Hsla>,
     /// Horizontal and vertical padding of a table cell.
     pub table_cell_padding: (Pixels, Pixels),
     /// Space above and below a thematic break.
@@ -265,13 +270,17 @@ impl Redline {
     }
 }
 
-/// Block margins as a browser gives unstyled HTML: siblings are as far
-/// apart as the larger of their margins. Paragraphs, quotes and top-level
-/// lists have a margin of the text size, code blocks of the code size, and
-/// tables none.
+/// Block margins as a stylesheet gives them: siblings are as far apart as
+/// the larger of the earlier one's bottom margin and the later one's top
+/// margin. Nested lists, and paragraphs in a tight list item, have none.
 pub struct Margins {
-    /// Heading margins for levels 1 to 6, relative to the heading's size.
-    pub heading: [f32; 6],
+    /// Top and bottom heading margins for levels 1 to 6, relative to the
+    /// heading's size.
+    pub heading: [(f32, f32); 6],
+    /// Top and bottom margins of paragraphs, quotes and top-level lists.
+    pub text: (Pixels, Pixels),
+    pub code: (Pixels, Pixels),
+    pub table: (Pixels, Pixels),
     pub rule: Pixels,
 }
 
@@ -477,9 +486,15 @@ impl MarkupStyle {
     /// scaled by `zoom`. Rules, borders and corners keep their size.
     pub fn zoomed(self, zoom: f32) -> Self {
         let (pad_x, pad_y) = self.table_cell_padding;
+        let (code_x, code_y) = self.code_padding;
+        let pair = |(top, bottom): (Pixels, Pixels)| (top * zoom, bottom * zoom);
         Self {
+            max_width: self.max_width.map(|width| width * zoom),
             text_size: self.text_size * zoom,
             margins: self.margins.map(|margins| Margins {
+                text: pair(margins.text),
+                code: pair(margins.code),
+                table: pair(margins.table),
                 rule: margins.rule * zoom,
                 ..margins
             }),
@@ -500,7 +515,7 @@ impl MarkupStyle {
             url_slug: self.url_slug.map(|slug| slug.zoomed(zoom)),
             blank_line: self.blank_line.map(|line| line * zoom),
             code_text_size: self.code_text_size * zoom,
-            code_padding: self.code_padding * zoom,
+            code_padding: (code_x * zoom, code_y * zoom),
             quote_padding: self.quote_padding * zoom,
             table_cell_padding: (pad_x * zoom, pad_y * zoom),
             rule_padding: self.rule_padding * zoom,
@@ -515,6 +530,7 @@ impl MarkupStyle {
         };
         Self {
             background: c(0xffffffff, 0x0d1117ff),
+            max_width: None,
             font_family: editor::platform::ui_font(),
             mono_family: crate::theme::MONO.into(),
             text_size: px(14.),
@@ -566,7 +582,7 @@ impl MarkupStyle {
             code_background: c(0xf6f8faff, 0x151b23ff),
             code_text_size: px(11.9),
             code_line_height: 1.45,
-            code_padding: px(16.),
+            code_padding: (px(16.), px(16.)),
             code_border: None,
             code_wraps: false,
             language_code: None,
@@ -579,6 +595,7 @@ impl MarkupStyle {
             quote_text_color: c(0x59636eff, 0x9198a1ff),
             numbering: [Numbering::Decimal, Numbering::Roman, Numbering::Alpha],
             table_stripe: c(0xf6f8faff, 0x151b23ff),
+            table_header_background: None,
             table_cell_padding: (px(13.), px(6.)),
             rule_padding: px(8.),
             rule_height: px(1.),
@@ -628,7 +645,12 @@ impl MarkupStyle {
             heading_line_height: 1.15,
             muted_h6: false,
             margins: Some(Margins {
-                heading: [0.67, 0.83, 1., 1.33, 1.67, 2.33],
+                heading: [0.67, 0.83, 1., 1.33, 1.67, 2.33].map(|em| (em, em)),
+                // A margin of the text size, and of the code's size around
+                // code blocks.
+                text: (px(13.), px(13.)),
+                code: (px(11.7), px(11.7)),
+                table: (px(0.), px(0.)),
                 rule: px(6.5),
             }),
             block_gap: px(13.),
@@ -664,7 +686,7 @@ impl MarkupStyle {
             code_text_size: px(11.7),
             // Menlo's normal line height, 14px at 11.7px.
             code_line_height: 14. / 11.7,
-            code_padding: px(8.),
+            code_padding: (px(8.), px(8.)),
             code_border: Some(border_color),
             code_wraps: true,
             radius: px(4.),
@@ -680,6 +702,100 @@ impl MarkupStyle {
             rule_color: c(0x9a9a9aff, 0x848484ff),
             syntax: None,
             ..github
+        }
+    }
+
+    /// A Letterbox email as its recipient sees it: the HTML `localmail
+    /// compose --markdown` builds with its default stylesheet,
+    /// localmail's `assets/compose.css`, whose values these are. The mail
+    /// is read in the stylesheet's light colors whatever the app's
+    /// appearance; unstyled elements keep the browser's defaults, as in
+    /// [`Self::rich_text`].
+    pub fn letterbox() -> Self {
+        let c = |hex: u32| -> Hsla { rgba(hex).into() };
+        let transparent = gpui::transparent_black();
+        let text_size = 14.;
+        let border_color = c(0xd0d7deff);
+        let muted_color = c(0x59636eff);
+        let code_background = c(0xf6f8faff);
+        let heading_scale = [22. / text_size, 18. / text_size, 16. / text_size, 1., 0.83, 0.67];
+        // h1 to h4 have 18px above and 8px below; h5 and h6 the browser's
+        // em margins.
+        let heading = |level: usize| match level {
+            0..4 => {
+                let size = text_size * heading_scale[level];
+                (18. / size, 8. / size)
+            }
+            4 => (1.67, 1.67),
+            _ => (2.33, 2.33),
+        };
+        let rich = Self::rich_text(false);
+        Self {
+            background: c(0xffffffff),
+            max_width: Some(px(680.)),
+            // -apple-system.
+            font_family: editor::platform::ui_font(),
+            // Menlo.
+            mono_family: editor::platform::MONO.into(),
+            text_size: px(text_size),
+            line_height: 1.5,
+            heading_scale,
+            heading_line_height: 1.25,
+            margins: Some(Margins {
+                heading: std::array::from_fn(heading),
+                text: (px(0.), px(12.)),
+                // The browser's 1em around `pre`, in its 13px.
+                code: (px(13.), px(13.)),
+                table: (px(0.), px(12.)),
+                rule: px(16.),
+            }),
+            block_gap: px(12.),
+            list_indent: px(24.),
+            bullet: Bullet {
+                size: px(5.),
+                left: px(10.),
+                top: px(9.),
+                ring_width: px(1.),
+            },
+            text_color: c(0x1f2328ff),
+            muted_color,
+            link_color: c(0x0969daff),
+            border_color,
+            inline_code: InlineBox {
+                scale: 13. / text_size,
+                color: None,
+                chip: Chip {
+                    background: code_background,
+                    border: None,
+                    radius: px(4.),
+                    pad_x: px(4.),
+                    pad_top: px(1.),
+                    pad_bottom: px(1.),
+                    icon: None,
+                },
+            },
+            code_background,
+            code_text_size: px(13.),
+            // `pre` inherits the body's line height.
+            code_line_height: 1.5,
+            code_padding: (px(12.), px(8.)),
+            code_border: None,
+            code_wraps: false,
+            // highlight.js in GitHub's light theme.
+            syntax: Some(SyntaxColors::github(false)),
+            radius: px(6.),
+            quote_bar_width: px(3.),
+            quote_bar_color: border_color,
+            quote_bar_radius: px(0.),
+            quote_padding: px(12.),
+            quote_text_color: muted_color,
+            table_stripe: transparent,
+            table_header_background: Some(code_background),
+            table_cell_padding: (px(10.), px(4.)),
+            rule_padding: px(0.),
+            rule_height: px(1.),
+            rule_color: border_color,
+            ..rich
         }
     }
 
@@ -714,6 +830,7 @@ impl MarkupStyle {
         };
         Self {
             background: c(0xffffffff, 0x1a1d21ff),
+            max_width: None,
             font_family: "Lato".into(),
             mono_family: "Roboto Mono".into(),
             text_size: px(15.),
@@ -782,7 +899,7 @@ impl MarkupStyle {
             code_background,
             code_text_size: px(12.),
             code_line_height: 1.50001,
-            code_padding: px(8.),
+            code_padding: (px(8.), px(8.)),
             code_border: Some(code_border),
             code_wraps: true,
             syntax: None,
@@ -807,6 +924,7 @@ impl MarkupStyle {
             quote_text_color: text_color,
             numbering: [Numbering::Decimal, Numbering::Alpha, Numbering::Roman],
             table_stripe: c(0x1d1c1d0a, 0x232529ff),
+            table_header_background: None,
             table_cell_padding: (px(13.), px(6.)),
             rule_padding: px(8.),
             rule_height: px(1.),
@@ -919,6 +1037,7 @@ pub fn render_preview(
     cx: &mut App,
 ) -> AnyElement {
     let (cache, width) = cache;
+    let width = style.max_width.map_or(width, |max| width.min(max));
     let (Some(colors), true) = (style.notes, style.slack_fallbacks) else {
         let posted;
         let blocks = if style.slack_fallbacks {
@@ -1201,6 +1320,7 @@ fn uncolored_root(style: &MarkupStyle) -> Div {
     div()
         .w_full()
         .min_w_0()
+        .when_some(style.max_width, |this, width| this.max_w(width))
         .font_family(style.font_family.clone())
         .text_size(style.text_size)
         .line_height(relative(style.line_height))
@@ -1216,7 +1336,9 @@ pub fn preview(target: Target, text: &str) -> Document {
         Target::Github => markup::github::parse(text),
         Target::GithubFile => markup::github::parse_file(text),
         Target::Slack => markup::slack::parse(text),
-        Target::Rich => markup::rich_text::pasted(&markup::github::parse(text)),
+        Target::Rich | Target::Letterbox => {
+            markup::rich_text::pasted(&markup::github::parse(text))
+        }
         Target::Plain => markup::plain::parse(text),
     }
 }
@@ -1282,7 +1404,7 @@ pub fn preview_mapped(target: Target, text: &str) -> Mapped {
             let map = markup::slack::posted_mapped(&document, &map).1;
             (document, map)
         }
-        Target::Rich => {
+        Target::Rich | Target::Letterbox => {
             let (document, map) = markup::github::parse_mapped(body);
             markup::rich_text::pasted_mapped(&document, &map)
         }
@@ -1434,6 +1556,8 @@ pub fn style(target: Target, dark: bool) -> MarkupStyle {
         Target::Github | Target::GithubFile => MarkupStyle::github(dark),
         Target::Slack => MarkupStyle::slack(dark),
         Target::Rich => MarkupStyle::rich_text(dark),
+        // The recipient reads the mail in the stylesheet's light colors.
+        Target::Letterbox => MarkupStyle::letterbox(),
         // The system font; nothing in plain text is styled.
         Target::Plain => MarkupStyle::github(dark),
     }
@@ -1766,7 +1890,7 @@ impl<'a> Renderer<'a> {
         let margined = |block: &Block| matches!(block, Block::Code { .. } | Block::Quote(_));
         match (&self.style.margins, prev) {
             (Some(margins), Some(prev)) => {
-                self.margin(margins, prev).max(self.margin(margins, block))
+                self.margin(margins, prev).1.max(self.margin(margins, block).0)
             }
             (Some(_), None) => px(0.),
             (None, _) => match block {
@@ -1821,20 +1945,23 @@ impl<'a> Renderer<'a> {
             .collect()
     }
 
-    /// `block`'s margin among its siblings with [`MarkupStyle::margins`].
-    fn margin(&self, margins: &Margins, block: &Block) -> Pixels {
+    /// `block`'s top and bottom margins among its siblings with
+    /// [`MarkupStyle::margins`].
+    fn margin(&self, margins: &Margins, block: &Block) -> (Pixels, Pixels) {
         let style = self.style;
         match block {
             Block::Heading { level, .. } => {
                 let level = (*level as usize).clamp(1, 6) - 1;
-                style.text_size * style.heading_scale[level] * margins.heading[level]
+                let size = style.text_size * style.heading_scale[level];
+                let (top, bottom) = margins.heading[level];
+                (size * top, size * bottom)
             }
-            Block::List(_) if self.list_depth > 0 => px(0.),
-            Block::Paragraph(_) if self.tight_item => px(0.),
-            Block::Code { .. } => style.code_text_size,
-            Block::Table(_) => px(0.),
-            Block::Rule => margins.rule,
-            _ => style.text_size,
+            Block::List(_) if self.list_depth > 0 => (px(0.), px(0.)),
+            Block::Paragraph(_) if self.tight_item => (px(0.), px(0.)),
+            Block::Code { .. } => margins.code,
+            Block::Table(_) => margins.table,
+            Block::Rule => (margins.rule, margins.rule),
+            _ => margins.text,
         }
     }
 
@@ -2110,7 +2237,8 @@ impl<'a> Renderer<'a> {
     fn code_box(&self) -> gpui::Div {
         let style = self.style;
         div()
-            .p(style.code_padding)
+            .px(style.code_padding.0)
+            .py(style.code_padding.1)
             .rounded(style.radius)
             .bg(style.code_background)
             .when_some(style.code_border, |this, color| {
@@ -2234,7 +2362,11 @@ impl<'a> Renderer<'a> {
                     .border_b_1()
                     .border_color(style.border_color)
                     .when(row_ix == 0, |this| {
-                        this.border_t_1().font_weight(style.strong_weight)
+                        this.border_t_1()
+                            .font_weight(style.strong_weight)
+                            .when_some(style.table_header_background, |this, background| {
+                                this.bg(background)
+                            })
                     })
                     .when(col_ix == 0, |this| this.border_l_1())
                     // Body rows alternate, starting unshaded.
@@ -2703,6 +2835,62 @@ mod tests {
                 super::preview(*target, "Body")
             );
         }
+    }
+
+    #[test]
+    fn letterbox_previews_with_its_stylesheet_in_light_colors() {
+        assert_eq!(Target::from_name("letterbox"), Some(Target::Letterbox));
+        assert_eq!(Target::Letterbox.name(), "letterbox");
+        let hex = |hex: u32| -> gpui::Hsla { gpui::rgba(hex).into() };
+        let points = |pixels: gpui::Pixels| (pixels / px(1.) * 100.).round() / 100.;
+        // The mail is read light even in the app's dark appearance.
+        let style = super::style(Target::Letterbox, true);
+        assert_eq!(style.background, hex(0xffffffff));
+        assert_eq!(style.max_width, Some(px(680.)));
+        assert_eq!(style.text_size, px(14.));
+        assert_eq!(style.line_height, 1.5);
+        assert_eq!(style.text_color, hex(0x1f2328ff));
+        assert_eq!(style.link_color, hex(0x0969daff));
+        let heading_sizes = [0, 1, 2].map(|level| points(style.text_size * style.heading_scale[level]));
+        assert_eq!(heading_sizes, [22., 18., 16.]);
+        assert_eq!(style.heading_line_height, 1.25);
+        assert_eq!(style.quote_bar_width, px(3.));
+        assert_eq!(style.quote_bar_color, hex(0xd0d7deff));
+        assert_eq!(style.quote_padding, px(12.));
+        assert_eq!(style.quote_text_color, hex(0x59636eff));
+        assert_eq!(points(style.text_size * style.inline_code.scale), 13.);
+        let chip = &style.inline_code.chip;
+        assert_eq!(chip.background, hex(0xf6f8faff));
+        assert_eq!(chip.radius, px(4.));
+        assert_eq!((chip.pad_x, chip.pad_top, chip.pad_bottom), (px(4.), px(1.), px(1.)));
+        assert_eq!(style.code_text_size, px(13.));
+        assert_eq!(style.code_background, hex(0xf6f8faff));
+        assert_eq!(style.code_padding, (px(12.), px(8.)));
+        assert_eq!(style.radius, px(6.));
+        assert_eq!(style.border_color, hex(0xd0d7deff));
+        assert_eq!(style.table_header_background, Some(hex(0xf6f8faff)));
+        assert_eq!(style.table_cell_padding, (px(10.), px(4.)));
+        assert_eq!(style.list_indent, px(24.));
+        assert_eq!(style.rule_height, px(1.));
+        assert_eq!(style.rule_color, hex(0xd0d7deff));
+
+        // Block margins collapse: the larger of the bottom margin above and
+        // the top margin below.
+        let doc = super::preview(
+            Target::Letterbox,
+            "Hi\n\n# Title\n\nText\n\n---\n\n> Quote\n\n- item\n\nEnd\n",
+        );
+        let renderer = super::Renderer::new(&style, None);
+        let gaps: Vec<f32> = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(ix, block)| {
+                let prev = ix.checked_sub(1).map(|ix| &doc.blocks[ix]);
+                points(renderer.gap_before(block, prev, style.block_gap))
+            })
+            .collect();
+        assert_eq!(gaps, [0., 18., 8., 16., 16., 12., 12.]);
     }
 
     use std::rc::Rc;

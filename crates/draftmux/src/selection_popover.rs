@@ -2596,7 +2596,9 @@ fn option_text(target: Target, option: &str, index: usize, marks: Hsla, dark: bo
 fn option_document(target: Target, option: &str) -> markup::Document {
     let option = option.trim();
     match target {
-        Target::Github | Target::GithubFile | Target::Rich => markup::github::parse_file(option),
+        Target::Github | Target::GithubFile | Target::Rich | Target::Letterbox => {
+            markup::github::parse_file(option)
+        }
         Target::Slack => markup::slack::parse(option),
         Target::Plain => markup::plain::parse(option),
     }
@@ -2619,7 +2621,7 @@ fn option_style(marks: Hsla, dark: bool) -> MarkupStyle {
     style.list_indent = px(18.);
     style.bullet.left = px(6.);
     style.bullet.top = px(7.);
-    style.code_padding = px(6.);
+    style.code_padding = (px(6.), px(6.));
     style
 }
 

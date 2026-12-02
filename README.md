@@ -23,7 +23,7 @@ https://github.com/user-attachments/assets/c01af06e-e89b-432c-b077-e68d4e0b0148
 - **An agent that edits with you.** Ask for changes in chat, to the whole draft
   or only the passages you've selected. On pi, your skills come along.
 - **A preview of the destination.** See the draft as it will look on GitHub, in
-  Slack, as rich text or as plain text while you write.
+  Slack, as rich text, as a Letterbox email or as plain text while you write.
 - **Alternatives for any passage.** Select text for rewordings, a shorter or
   tighter version, or your own actions. They load in the background while you
   keep writing, for as many passages as you like.

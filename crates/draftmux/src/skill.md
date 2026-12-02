@@ -68,8 +68,10 @@ draftmux open "$@" --target github --note 'PR description for the retry change'
 - `--target`: `github` for a GitHub comment, issue or PR, `github-file` for
   a Markdown file in a repository such as README.md, `slack` for Slack
   messages, `rich` for emails and documents with formatting such as bold and
-  lists, `plain` for plain text. Leave it out when the user hasn't said where
-  the message goes; Draftmux then uses its default for the directory.
+  lists, `letterbox` for an email that will be sent from Letterbox (Markdown,
+  rendered with Letterbox's stylesheet), `plain` for plain text. Leave it out
+  when the user hasn't said where the message goes; Draftmux then uses its
+  default for the directory.
 - `--backend`: leave it out unless the user names the agent the draft should
   run on, then pass `--backend claude` or `--backend pi`. Also pass
   `--backend pi` when `open` reports that Claude Code can't be used and the

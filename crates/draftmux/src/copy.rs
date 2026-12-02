@@ -37,7 +37,7 @@ pub fn copy(target: Target, text: &str, cx: &mut App) -> &'static str {
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
             "Copied markdown for a GitHub file"
         }
-        Target::Rich => {
+        Target::Rich | Target::Letterbox => {
             if write_rich_text(body, cx) {
                 "Copied as rich text"
             } else {

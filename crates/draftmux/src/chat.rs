@@ -2265,7 +2265,7 @@ fn message_style(theme: &Theme) -> MarkupStyle {
     style.text_size = px(13.);
     style.block_gap = px(8.);
     style.heading_gap = px(12.);
-    style.code_padding = px(10.);
+    style.code_padding = (px(10.), px(10.));
     style.zoomed(theme.zoom)
 }
 

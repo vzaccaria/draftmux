@@ -431,6 +431,9 @@ pub enum Target {
     Slack,
     /// Markdown pasted as rich text, such as into an email or a document.
     Rich,
+    /// Markdown for an email sent from Letterbox, rendered with Letterbox's
+    /// stylesheet and copied as rich text.
+    Letterbox,
     /// Plain text, such as an email body. `email` also reads as this
     /// target.
     #[serde(alias = "email")]
@@ -444,6 +447,7 @@ impl Target {
         Target::GithubFile,
         Target::Slack,
         Target::Rich,
+        Target::Letterbox,
         Target::Plain,
     ];
 
@@ -454,6 +458,7 @@ impl Target {
             Target::GithubFile => "github-file",
             Target::Slack => "slack",
             Target::Rich => "rich",
+            Target::Letterbox => "letterbox",
             Target::Plain => "plain",
         }
     }
@@ -480,6 +485,7 @@ impl Target {
             Target::GithubFile => "GitHub file",
             Target::Slack => "Slack",
             Target::Rich => "Rich text",
+            Target::Letterbox => "Letterbox",
             Target::Plain => "Plain text",
         }
     }
@@ -730,6 +736,7 @@ mod tests {
             (Target::GithubFile, r#""github-file""#),
             (Target::Slack, r#""slack""#),
             (Target::Rich, r#""rich""#),
+            (Target::Letterbox, r#""letterbox""#),
             (Target::Plain, r#""plain""#),
         ] {
             assert_eq!(serde_json::to_string(&target).unwrap(), json);

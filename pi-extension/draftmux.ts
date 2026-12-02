@@ -18,7 +18,7 @@ export const DRAFT_MESSAGE_TYPE = "draftmux-draft";
 export const SUMMARY_MESSAGE_TYPE = "draftmux-summary";
 export const TRUST_STATUS_KEY = "draftmux.trust";
 
-type Target = "github" | "github-file" | "slack" | "rich" | "plain";
+type Target = "github" | "github-file" | "slack" | "rich" | "letterbox" | "plain";
 
 type Config =
 	| { mode: "selection" }
@@ -32,6 +32,8 @@ const TARGET_SYNTAX: Record<Target, string> = {
 	slack:
 		"Markdown for a Slack message: every line break shows as written; **bold**, *italic*, ~~strike~~, `code`, [text](url) links; :shortcode: emoji and <@U…> mentions work; headings paste as a bold line and tables as a code block; keep list items to one line",
 	rich: "Markdown, pasted as rich text into an email or document (headings, bold, italic, links, lists, quotes, code and tables carry over; no raw HTML, alerts or @mentions; no subject line)",
+	letterbox:
+		"Markdown for an email that will be sent from Letterbox, rendered with Letterbox's stylesheet (headings, bold, italic, links, lists, quotes, code and tables carry over; no raw HTML, alerts or @mentions; no subject line)",
 	plain:
 		"plain text, such as an email body (no Markdown syntax such as **bold**, # headings, backticks, [text](url) links or tables; write URLs in full; no subject line)",
 };

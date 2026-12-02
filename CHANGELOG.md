@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- New: a Letterbox target (`--target letterbox`) previews an email as
+  Letterbox sends it, with its default stylesheet.
+
 ## vz-v1.0.0-rc.1 (2026-12-02)
 
 - New: Hand off drafts from [oh-my-pi](https://github.com/can1357/oh-my-pi)

@@ -1,30 +1,28 @@
 # Draftmux — State
 
-Updated: 2026-12-01
+Updated: 2026-12-02
 
 ## Roadmap
 
 Active (children + detail in bd; run `bd show <id>`):
 
-1. `dmx-eru` — Draftmux 1.0.0-rc.1 (omp as third agent backend). Detail:
-   `/pm release view`. Open: `.16` gate (user evaluation pending).
+(none: rc.1 released; next epic is 1.0.0 final, created after rc use.)
 
 Parked: `dmx-qwl` upstream sync procedure · 1.0.0 final (declared in
-releases.json, epic created after rc).
+releases.json; gate = rc gate + no open bug beads).
 
 ## Handoff
 
-Written: 2026-12-01 · agent
+Written: 2026-12-02 · agent
 
-Done: all rc.1 children `dmx-eru.1`–`.15` closed (fork identity, omp
-storage/launch/protocol/fork/selection, source recognition, claude-convert,
-profiles, settings/trust, thinking auto, three-way UI, extension shim,
-skill/docs). State: scoped tests green, clippy on touched crates clean, omp
-smoke green; pre-gate evidence in `dmx-eru.16` notes. Next: 1) user checks
-the GUI (list in OmpUI report: agent switch menu, omp footer/auto thinking,
-Settings omp group/profiles/"What omp reads here") 2) fix pi login and run
-pi smokes 3) gate: `just clippy`, app build + sha256, rename CHANGELOG
-`## Unreleased` → `## vz-v1.0.0-rc.1 (date)`, bump Cargo version, tag.
-Gotchas: shell-env `missing_shell_falls_back` fails on this Mac (pi in
-/opt/homebrew; pre-existing); `just` not installed; hooks not installed.
+Done: `vz-v1.0.0-rc.1` tagged on fb18d77 (local, not pushed); installed in
+/Applications (it.vzaccaria.Draftmux, ~/.local/bin/draftmux link); skill
+installed for Claude Code/omp/pi. Gate evidence in `dmx-eru.16` notes. Gate
+now omp-only for real-agent checks (policy changed 2026-12-02). State: build
+and scoped tests green. Next: 1) use rc daily, file bugs as beads labelled
+`release:1.0.0` 2) `/pm release plan 1.0.0` when ready 3) push tag/branch
+via `/pm sync` when the user asks. Gotchas: pi compaction smoke fails on
+v0.8.0 too (pi behaviour); shell-env `missing_shell_falls_back` fails on
+this Mac; `just`/`checkle` not installed (run checkle.toml command directly);
+prerelease versions bundle as MAJOR.MINOR.PATCH in Info.plist.
 Blockers: none.

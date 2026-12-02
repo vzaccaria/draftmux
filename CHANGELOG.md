@@ -1,10 +1,19 @@
 # Changelog
 
-## Unreleased
+## vz-v1.0.0-rc.1 (2026-12-02)
 
 - New: Hand off drafts from [oh-my-pi](https://github.com/can1357/oh-my-pi)
   (`omp`) sessions. The draft continues on omp, in the omp profile the session
   came from, and `draftmux skill install` makes the skill available to omp.
+- New: omp is a third agent next to pi and Claude Code. Pick it in Settings
+  (with its own profile, drafting model and selection model per directory) or
+  from the agent menu in the chat header, or start a draft on it with
+  `draftmux open --backend omp [--omp-profile <name>]`. Selection actions and
+  Claude Code transcripts handed off to omp run on omp too.
+- New: omp drafts can think at the `auto` level, chosen in the chat's thinking
+  menu or in Settings.
+- Changed: this fork installs as its own app (`it.vzaccaria.Draftmux`) and no
+  longer offers updates from the upstream releases.
 
 ## v0.8.0 (2026-11-27)
 

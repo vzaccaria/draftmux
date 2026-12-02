@@ -258,7 +258,6 @@ fn omp_forks_on_the_source_model_with_only_the_bundled_extension() {
             session_dir,
             "--model",
             "anthropic/claude-haiku-4-5",
-            "--no-extensions",
             "-e",
             "/app/draftmux.ts"
         ])

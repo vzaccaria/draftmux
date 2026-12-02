@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fixed: drafts and selection replies on omp now load your configured omp
+  extensions, such as privacy guards, instead of running without them.
+- New: `draftmux open`, `show` and `save` find the session they are called
+  from, so the skill no longer runs a shell snippet to locate it; an omp
+  session still continues on omp in its own profile.
 - New: a Letterbox target (`--target letterbox`) previews an email as
   Letterbox sends it, with its default stylesheet.
 

@@ -16,12 +16,13 @@ use serde::Serialize;
 
 /// Print a draft's text as the app last saved it.
 #[derive(clap::Args, Debug)]
-#[command(group(ArgGroup::new("draft").required(true).args(["id", "source"])))]
+#[command(group(ArgGroup::new("draft").args(["id", "source"])))]
 pub struct Args {
     /// Draft ID, as printed by `draftmux open`.
     id: Option<String>,
     /// Session file the draft was handed off from, as passed to `draftmux
     /// open`. If several drafts match, the most recently active one is shown.
+    /// Without an ID or `--source`, the session `draftmux` is called from.
     #[arg(long, value_name = "SESSION_FILE")]
     source: Option<PathBuf>,
     /// Print the absolute path of the live draft.md instead of its text.
@@ -56,6 +57,10 @@ struct FileJson<'a> {
 
 /// Runs the command against the default drafts directory.
 pub fn main(args: Args) -> Result<()> {
+    let mut args = args;
+    if args.id.is_none() && args.source.is_none() {
+        args.source = Some(crate::here::current()?.file);
+    }
     let store = Store::open_default()?;
     run(&args, &store, &mut io::stdout().lock(), &mut io::stderr())
 }
@@ -109,7 +114,7 @@ pub(crate) fn resolve(
     err: &mut impl Write,
 ) -> Result<Draft> {
     let Some(source) = source else {
-        let id = id.expect("clap requires an id or --source");
+        let id = id.expect("main fills --source when the ID is left out");
         return match crate::drafts::load(store, id)? {
             draft if draft.meta.is_sample() => Err(anyhow!("no draft with id {id}")),
             draft => Ok(draft),
@@ -471,8 +476,8 @@ mod tests {
     }
 
     #[test]
-    fn requires_exactly_one_selector_and_one_output_mode() {
-        assert!(parse(&[]).is_err());
+    fn takes_at_most_one_selector_and_one_output_mode() {
+        assert!(parse(&[]).is_ok());
         assert!(parse(&["id", "--source", "/s/a.jsonl"]).is_err());
         assert!(parse(&["id", "--path", "--json"]).is_err());
         assert!(parse(&["id", "--json"]).is_ok());

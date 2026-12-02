@@ -147,13 +147,12 @@ pub(crate) struct DraftProcess<'a> {
 }
 
 /// Adds `-e <ext>`, the cwd, the profile and the extension's environment.
-/// omp loads no other extensions and edits with pi's replacements, the
-/// form the bundled extension's draft guard reads.
+/// omp keeps the user's own extensions (privacy guards among them) and
+/// edits with pi's replacements, the form the bundled extension's draft
+/// guard reads.
 pub(crate) fn draft_process(command: &mut Command, draft: &DraftProcess) {
     if let Flavor::Omp { .. } = draft.flavor {
-        command
-            .arg("--no-extensions")
-            .env("PI_EDIT_VARIANT", "replace");
+        command.env("PI_EDIT_VARIANT", "replace");
     }
     draft.flavor.set_profile(command, draft.agent_dir);
     command
@@ -1029,7 +1028,6 @@ mod tests {
                 "rpc",
                 "--resume",
                 &file,
-                "--no-extensions",
                 "-e",
                 "/app/draftmux.ts"
             ]

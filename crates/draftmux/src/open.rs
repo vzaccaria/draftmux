@@ -39,7 +39,9 @@ const FORK_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(clap::Args, Debug)]
 pub struct Args {
     /// pi or omp session file or Claude Code transcript to hand off from.
-    session_file: PathBuf,
+    /// Defaults to the session `draftmux` is called from, which also picks
+    /// the backend and profile flags left out.
+    session_file: Option<PathBuf>,
     /// Agent the draft runs on. `claude` continues a Claude Code transcript
     /// as a native Claude Code session; `omp` continues any source on
     /// oh-my-pi; pi can't continue an omp session's history, only start
@@ -81,6 +83,30 @@ pub struct Args {
     /// The summary read from stdin for `--summary`.
     #[arg(skip)]
     summary_text: Option<String>,
+}
+
+impl Args {
+    /// Hands off from `here`, taking its backend and profile where the
+    /// flags don't choose them.
+    fn fill_from(&mut self, here: crate::here::Here) {
+        use crate::here::Hint;
+        self.session_file = Some(here.file);
+        match here.hint {
+            Hint::Omp(profile) if matches!(self.backend, None | Some(BackendArg::Omp)) => {
+                self.backend = Some(BackendArg::Omp);
+                if self.omp_profile.is_none() && self.pi_agent_dir.is_none() {
+                    self.omp_profile = profile.map(PathBuf::from);
+                }
+            }
+            Hint::Pi(dir)
+                if matches!(self.backend, None | Some(BackendArg::Pi))
+                    && self.omp_profile.is_none() =>
+            {
+                self.pi_agent_dir.get_or_insert(dir);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +166,9 @@ pub fn main(args: Args) -> Result<u8> {
     let claude = claude_available;
     let settings = load_settings();
     let mut args = args;
+    if args.session_file.is_none() {
+        args.fill_from(crate::here::current()?);
+    }
     if args.summary {
         let mut text = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
@@ -232,8 +261,12 @@ fn create(
 ) -> Result<Draft> {
     // `show --source` matches this path exactly and normalizes its argument
     // the same way.
-    let path = std::path::absolute(&args.session_file)
-        .with_context(|| format!("resolving {}", args.session_file.display()))?;
+    let session_file = args
+        .session_file
+        .as_deref()
+        .context("no session file to hand off from")?;
+    let path = std::path::absolute(session_file)
+        .with_context(|| format!("resolving {}", session_file.display()))?;
     let home = std::env::home_dir().context("no home directory")?;
     let info = source::inspect(&path, &home)?;
     let resolved = settings.resolve(&info.cwd, &home);
@@ -652,6 +685,54 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: Args,
+    }
+
+    fn here(file: &str, hint: crate::here::Hint) -> crate::here::Here {
+        crate::here::Here {
+            file: file.into(),
+            hint,
+        }
+    }
+
+    #[test]
+    fn detected_session_fills_left_out_flags() {
+        use crate::here::Hint;
+        let mut args = parse(&[]);
+        args.fill_from(here("/s.jsonl", Hint::Omp(Some("work".into()))));
+        assert_eq!(args.session_file.as_deref(), Some(Path::new("/s.jsonl")));
+        assert_eq!(args.backend, Some(BackendArg::Omp));
+        assert_eq!(args.omp_profile.as_deref(), Some(Path::new("work")));
+
+        let mut args = parse(&["--omp-profile", "mine"]);
+        args.fill_from(here("/s.jsonl", Hint::Omp(Some("work".into()))));
+        assert_eq!(args.omp_profile.as_deref(), Some(Path::new("mine")));
+
+        let mut args = parse(&["--backend", "pi"]);
+        args.fill_from(here("/s.jsonl", Hint::Omp(Some("work".into()))));
+        assert_eq!(args.backend, Some(BackendArg::Pi));
+        assert_eq!(args.omp_profile, None);
+
+        let mut args = parse(&[]);
+        args.fill_from(here("/s.jsonl", Hint::Pi("/p".into())));
+        assert_eq!(args.backend, None);
+        assert_eq!(args.pi_agent_dir.as_deref(), Some(Path::new("/p")));
+
+        let mut args = parse(&["--pi-agent-dir", "/mine"]);
+        args.fill_from(here("/s.jsonl", Hint::Pi("/p".into())));
+        assert_eq!(args.pi_agent_dir.as_deref(), Some(Path::new("/mine")));
+
+        let mut args = parse(&["--backend", "claude"]);
+        args.fill_from(here("/s.jsonl", Hint::Pi("/p".into())));
+        assert_eq!(args.pi_agent_dir, None);
+    }
+
+    #[test]
+    fn session_file_is_optional() {
+        assert_eq!(parse(&["--note", "x"]).session_file, None);
+        assert_eq!(
+            parse(&["/s.jsonl"]).session_file.as_deref(),
+            Some(Path::new("/s.jsonl"))
+        );
     }
 
     fn parse(argv: &[&str]) -> Args {

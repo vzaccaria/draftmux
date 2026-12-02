@@ -13,56 +13,21 @@ draft, they either say so in the same conversation or run the skill again:
   or send it, including after the conversation was compacted. Follow "Read it
   back" below.
 
-## Locate this session
+## Run draftmux
 
-Every command below starts with these lines. Shell variables don't survive
-between commands, so repeat them each time; never reuse a path from memory.
-Run them outside any shell sandbox: they start the Draftmux app and reach it
-through a local socket, which a sandbox can block.
+Run every command below outside any shell sandbox: they start the Draftmux
+app and reach it through a local socket, which a sandbox can block.
 
-```sh
-f=
-if [ -n "${DRAFTMUX_DRAFT_PATH:-}" ]; then
-  echo "draftmux: this session is already a Draftmux draft; edit $DRAFTMUX_DRAFT_PATH directly" >&2
-  exit 1
-elif [ -n "${PI_SESSION_ID:-}" ]; then
-  f=${PI_SESSION_FILE:-}
-elif [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
-  f=$(find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -mindepth 2 -maxdepth 2 \
-    -name "$CLAUDE_CODE_SESSION_ID.jsonl" -print -quit)
-elif [ "${PI_CODING_AGENT:-}" = true ]; then
-  echo "draftmux: pi didn't set PI_SESSION_ID for bash; a pi extension that replaces the bash tool may not pass it through" >&2
-fi
-[ -f "$f" ] || { echo "draftmux: can't find this session's file" >&2; exit 1; }
-set -- "$f"
-case $f in
-  "$HOME"/.omp/profiles/*/agent/*)
-    p=${f#"$HOME"/.omp/profiles/}
-    set -- "$@" --backend omp --omp-profile "${p%%/*}" ;;
-  "$HOME"/.omp/*) set -- "$@" --backend omp ;;
-  *)
-    if [ -n "${OMPCODE:-}" ]; then
-      set -- "$@" --backend omp
-      [ -n "${OMP_PROFILE:-}" ] && set -- "$@" --omp-profile "$OMP_PROFILE"
-    elif [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
-      set -- "$@" --pi-agent-dir "$PI_CODING_AGENT_DIR"
-    fi ;;
-esac
-```
-
-The last lines hand the session's agent on to `draftmux open`: an omp
-(oh-my-pi) session continues on omp, in the omp profile that wrote it, and a
-pi session in its pi profile.
-
-If it fails, report the error to the user. Don't guess the session file by
-other means.
+`draftmux open` and `draftmux show` find this conversation's session file
+themselves, and an omp (oh-my-pi) session continues on omp, in the omp
+profile that wrote it, and a pi session in its pi profile. If they report
+that they can't find the session, report the error to the user. Don't guess
+the session file and pass it by other means.
 
 ## Hand off
 
-Run the locator, then:
-
 ```sh
-draftmux open "$@" --target github --note 'PR description for the retry change'
+draftmux open --target github --note 'PR description for the retry change'
 ```
 
 - `--target`: `github` for a GitHub comment, issue or PR, `github-file` for
@@ -75,8 +40,8 @@ draftmux open "$@" --target github --note 'PR description for the retry change'
 - `--backend`: leave it out unless the user names the agent the draft should
   run on, then pass `--backend claude` or `--backend pi`. Also pass
   `--backend pi` when `open` reports that Claude Code can't be used and the
-  user still wants the draft. In an omp session the locator already passes
-  `--backend omp`; never pass a second `--backend`.
+  user still wants the draft. In an omp session `open` already continues on
+  omp; don't pass `--backend` there.
 - `--note`: a short phrase naming the message, such as `'reply to Maya about
   the flaky CI job'`. Draftmux's agent already has this conversation's
   context, so don't restate or outline it. Single-quote it; write `'` as
@@ -114,7 +79,7 @@ for that agent and pass it with `--summary` on stdin, with a heredoc. It
 combines with `--target`, `--note` and `--draft-file`:
 
 ```sh
-draftmux open "$@" --target github --note 'PR description for the retry change' --summary <<'DRAFTMUX_SUMMARY'
+draftmux open --target github --note 'PR description for the retry change' --summary <<'DRAFTMUX_SUMMARY'
 Summary in Markdown.
 DRAFTMUX_SUMMARY
 ```
@@ -135,8 +100,7 @@ comma-separated strings rather than lists.
 
 ## Read it back
 
-When the user says the draft is done, run the locator again, then read the
-draft from Draftmux. Use the text exactly as it is: the user has already
+When the user says the draft is done, read the draft from Draftmux. Use the text exactly as it is: the user has already
 polished it, so don't rewrite, reformat, shorten or fix it.
 
 Use `--json` to read the ordered `fields` map and the `body` without
@@ -144,7 +108,7 @@ frontmatter. The top-level `title` is the stored metadata title, not the
 frontmatter title; use `fields.title` for a PR or issue.
 
 ```sh
-draft=$(draftmux show --source "$f" --json) || exit 1
+draft=$(draftmux show --json) || exit 1
 title=$(printf '%s' "$draft" | jq -er '.fields.title | select(length > 0)') || exit 1
 printf '%s' "$draft" | jq -j '.body' | gh pr create --title "$title" --body-file -
 ```
@@ -160,14 +124,14 @@ A draft opened with `--draft-file` has a `file` object in `--json`, with
 the file's `path`, whether the file is `saved` with the draft's text, and
 whether it was `changed_on_disk` outside the draft. When `saved` is true,
 the file already holds the draft; don't write it again. Otherwise save it
-with `draftmux save --source "$f"`, which prints the file's path. If `save`
+with `draftmux save`, which prints the file's path. If `save`
 refuses because the file changed or was removed, tell the user; pass
 `--overwrite` only when they ask to replace it.
 
 A `github-file` draft without a `file` is the file's complete text,
 frontmatter included and already wrapped. Write the raw draft to the file
 unchanged, for example
-`cp "$(draftmux show --source "$f" --path)" README.md`. A `github` draft
+`cp "$(draftmux show --path)" README.md`. A `github` draft
 keeps each paragraph on one line; when it goes into a Markdown file instead,
 wrap paragraphs and list items to the repository's Markdown line length, if
 it has one, and change nothing else.

@@ -13,12 +13,13 @@ use draftmux_storage::{FileSave, Store};
 
 /// Write a draft back to the file it was opened from.
 #[derive(clap::Args, Debug)]
-#[command(group(ArgGroup::new("draft").required(true).args(["id", "source"])))]
+#[command(group(ArgGroup::new("draft").args(["id", "source"])))]
 pub struct Args {
     /// Draft ID, as printed by `draftmux open`.
     id: Option<String>,
     /// Session file the draft was handed off from, as passed to `draftmux
     /// open`. If several drafts match, the most recently active one is saved.
+    /// Without an ID or `--source`, the session `draftmux` is called from.
     #[arg(long, value_name = "SESSION_FILE")]
     source: Option<PathBuf>,
     /// Write the file even if it was changed or removed since the draft last
@@ -29,6 +30,10 @@ pub struct Args {
 
 /// Runs the command against the default drafts directory.
 pub fn main(args: Args) -> Result<()> {
+    let mut args = args;
+    if args.id.is_none() && args.source.is_none() {
+        args.source = Some(crate::here::current()?.file);
+    }
     let store = Store::open_default()?;
     run(&args, &store, &mut io::stdout().lock(), &mut io::stderr())
 }

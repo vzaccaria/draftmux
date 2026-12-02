@@ -76,7 +76,7 @@ fn body(handoff: Handoff) -> String {
 
 fn install_main() -> Result<u8> {
     let home = std::env::home_dir().context("can't find the home directory")?;
-    // The same config dir the skill's session locator uses.
+    // The same config dir `draftmux open` finds Claude Code sessions in.
     let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)

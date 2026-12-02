@@ -534,7 +534,7 @@ fn command(
             config.model.clone()
         }
         Flavor::Omp { .. } => {
-            pi.arg("--resume").arg(session_copy).arg("--no-extensions");
+            pi.arg("--resume").arg(session_copy);
             config
                 .model
                 .clone()
@@ -1088,7 +1088,6 @@ mod tests {
                 "-p",
                 "--resume",
                 copy_arg,
-                "--no-extensions",
                 "-e",
                 "/ext/draftmux.ts",
                 "--no-context-files",
@@ -1103,7 +1102,7 @@ mod tests {
 
         config.model = Some("openai/gpt-6".into());
         assert_eq!(
-            args(&build(&config))[9..],
+            args(&build(&config))[8..],
             ["--model", "openai/gpt-6", "--thinking", "high"]
         );
     }

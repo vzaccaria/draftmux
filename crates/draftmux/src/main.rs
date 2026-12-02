@@ -22,6 +22,7 @@ mod focus;
 mod fold;
 mod format;
 mod help_window;
+mod here;
 mod inline_text;
 mod ipc;
 mod list;

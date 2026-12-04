@@ -83,6 +83,13 @@ pub struct Args {
     /// The summary read from stdin for `--summary`.
     #[arg(skip)]
     summary_text: Option<String>,
+    /// Shell command that sends the draft when the user presses Send
+    /// (⌘⇧↩) in the app. It runs with `sh -c` in the draft's directory and
+    /// the login shell's environment, reads the body without frontmatter on
+    /// stdin and each frontmatter field in `DRAFTMUX_FIELD_<NAME>`. When it
+    /// succeeds the draft is archived.
+    #[arg(long, value_name = "COMMAND")]
+    on_send: Option<String>,
 }
 
 impl Args {
@@ -297,6 +304,9 @@ fn create(
         Some(text) => Some(text.trim().to_owned()),
         None => None,
     };
+    if args.on_send.as_deref().is_some_and(|command| command.trim().is_empty()) {
+        bail!("--on-send needs a command");
+    }
     // Read before the draft exists, so a missing file creates nothing.
     let (text, file) = match &args.draft_file {
         Some(file) => {
@@ -334,6 +344,7 @@ fn create(
         settings,
         text: text.clone(),
         file: file.clone(),
+        on_send: args.on_send.clone(),
     };
     if agent == BackendArg::Claude {
         let mut settings = resolved.draft_settings();

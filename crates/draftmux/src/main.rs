@@ -45,6 +45,7 @@ mod scrollbar;
 mod selectable;
 mod selection;
 mod selection_popover;
+mod send;
 mod settings_window;
 mod show;
 mod single_window;
@@ -169,6 +170,7 @@ fn run_app() -> Result<()> {
         selectable::init(cx);
         format::init(cx);
         copy::init(cx);
+        send::init(cx);
         chat::init(cx);
         model_picker::init(cx);
         menu::init(cx);
@@ -207,6 +209,7 @@ fn run_app() -> Result<()> {
             Menu::new("Draft").items([
                 MenuItem::action("Copy", copy::Copy),
                 MenuItem::action("Format", format::Format),
+                MenuItem::action("Send", send::SendDraft),
                 MenuItem::separator(),
                 MenuItem::action("Compact Session", chat::CompactSession),
             ]),

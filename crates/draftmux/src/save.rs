@@ -99,6 +99,7 @@ mod tests {
                 settings: Default::default(),
                 text: "old\n".into(),
                 file,
+                on_send: None,
             })
             .unwrap()
             .id

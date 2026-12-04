@@ -9,6 +9,11 @@
   session still continues on omp in its own profile.
 - New: a Letterbox target (`--target letterbox`) previews an email as
   Letterbox sends it, with its default stylesheet.
+- New: an agent can leave a draft's sending to Draftmux with
+  `draftmux open --on-send '<command>'`. Send (`⌘⇧↩`, or the toolbar's Send
+  button) runs the command with the body on stdin and the frontmatter fields
+  in `DRAFTMUX_FIELD_<NAME>`, then archives the draft and quits when no other
+  draft is open; `show --json` reports `sent_at`.
 
 ## vz-v1.0.0-rc.1 (2026-12-02)
 

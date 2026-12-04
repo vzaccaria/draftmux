@@ -1,0 +1,180 @@
+//! The Send action: runs the command the handing-off agent left with
+//! `draftmux open --on-send`, which takes the message from there, such as
+//! putting an email in Letterbox's Outbox. The window then archives the
+//! draft.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use gpui::{App, KeyBinding, actions};
+
+actions!(send, [SendDraft]);
+
+/// How much of a failed command's output the error quotes.
+const DETAIL_LINES: usize = 3;
+const DETAIL_CHARS: usize = 300;
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        editor::secondary!("shift-enter"),
+        SendDraft,
+        None,
+    )]);
+}
+
+/// A draft to send with its `on_send` command.
+pub struct Request {
+    pub id: String,
+    pub command: String,
+    /// The draft's directory, where the command runs.
+    pub cwd: PathBuf,
+    /// The draft's text in Markdown, frontmatter included.
+    pub text: String,
+}
+
+/// Runs `request`'s command with `sh`, a `/bin/sh` carrying the
+/// environment to run it in, and waits for it. The command reads the body
+/// without frontmatter on stdin, each frontmatter field in
+/// `DRAFTMUX_FIELD_<NAME>` and the draft's ID in `DRAFTMUX_DRAFT_ID`. A
+/// failure quotes the end of what the command printed.
+pub fn run(mut sh: Command, request: &Request) -> Result<()> {
+    let draft = markup::frontmatter::parse(&request.text);
+    sh.arg("-c")
+        .arg(&request.command)
+        .current_dir(&request.cwd)
+        .env("DRAFTMUX_DRAFT_ID", &request.id)
+        .envs(
+            draft
+                .fields
+                .iter()
+                .map(|(name, value)| (field_variable(name), value)),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = sh.spawn().context("couldn't start the send command")?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let body = draft.body.to_owned();
+    // A command that doesn't read its stdin closes the pipe, so a failed
+    // write isn't the command failing. Written beside the wait so a body
+    // larger than the pipe can't block on a command waiting to print.
+    let writer = std::thread::spawn(move || stdin.write_all(body.as_bytes()).ok());
+    let output = child
+        .wait_with_output()
+        .context("couldn't wait for the send command")?;
+    writer.join().ok();
+    if output.status.success() {
+        return Ok(());
+    }
+    let status = match output.status.code() {
+        Some(code) => format!("exited with {code}"),
+        None => "was killed".to_owned(),
+    };
+    // Tools that report errors as JSON on stdout leave stderr empty.
+    let printed = [&output.stderr, &output.stdout]
+        .into_iter()
+        .map(|bytes| String::from_utf8_lossy(bytes))
+        .find(|text| !text.trim().is_empty());
+    match printed {
+        Some(text) => bail!("the send command {status}: {}", detail(&text)),
+        None => bail!("the send command {status}"),
+    }
+}
+
+/// `DRAFTMUX_FIELD_` and `name` in upper case, with `_` for anything but
+/// ASCII letters and digits.
+fn field_variable(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("DRAFTMUX_FIELD_{name}")
+}
+
+/// The last non-blank lines of `text`, joined, cut to [`DETAIL_CHARS`].
+fn detail(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let joined = lines[lines.len().saturating_sub(DETAIL_LINES)..].join(" · ");
+    match joined.char_indices().nth(DETAIL_CHARS) {
+        Some((end, _)) => format!("{}…", &joined[..end]),
+        None => joined,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn request(dir: &std::path::Path, command: &str, text: &str) -> Request {
+        Request {
+            id: "draft-1".into(),
+            command: command.into(),
+            cwd: dir.to_owned(),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn hands_the_body_on_stdin_and_the_fields_in_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "---\nto: \"Ada Lovelace, Bob\"\nreply-to: Carol\nsubject: Plan\n---\nHi Ada,\n\nsee you.\n";
+        let command = r#"cat > body.md; printf '%s\n' "$DRAFTMUX_DRAFT_ID" "$DRAFTMUX_FIELD_TO" "$DRAFTMUX_FIELD_REPLY_TO" "$DRAFTMUX_FIELD_SUBJECT" "${DRAFTMUX_FIELD_CC-unset}" > env"#;
+        run(Command::new("/bin/sh"), &request(dir.path(), command, text)).unwrap();
+        let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("body.md"), "Hi Ada,\n\nsee you.\n");
+        assert_eq!(
+            read("env"),
+            "draft-1\nAda Lovelace, Bob\nCarol\nPlan\nunset\n"
+        );
+    }
+
+    #[test]
+    fn a_failure_quotes_the_end_of_stderr_else_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(
+            Command::new("/bin/sh"),
+            &request(
+                dir.path(),
+                "echo one >&2; echo two >&2; echo three >&2; echo four >&2; exit 3",
+                "body",
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the send command exited with 3: two · three · four"
+        );
+        let err = run(
+            Command::new("/bin/sh"),
+            &request(dir.path(), r#"echo '{"error":"queue"}'; exit 1"#, "body"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"the send command exited with 1: {"error":"queue"}"#
+        );
+    }
+
+    #[test]
+    fn a_command_that_ignores_a_large_body_still_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "x".repeat(1 << 20);
+        run(
+            Command::new("/bin/sh"),
+            &request(dir.path(), "true", &text),
+        )
+        .unwrap();
+    }
+}

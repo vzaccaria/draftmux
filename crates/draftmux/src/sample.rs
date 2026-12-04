@@ -60,6 +60,7 @@ pub fn create(store: &Store, settings: &Settings, home: &Path) -> Result<Draft> 
         settings: edit::session_settings(kind, &resolved),
         text: TEXT.to_owned(),
         file: None,
+        on_send: None,
     };
     let draft = store.create_with_session(new, |draft| {
         edit::empty_session(kind, home, &draft.session_dir(), &resolved, home, None)

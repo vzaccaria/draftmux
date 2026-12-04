@@ -45,6 +45,11 @@ pub struct Meta {
     /// The file the draft was opened from (`draftmux open --draft-file`),
     /// which saving writes the draft back to.
     pub file: Option<LinkedFile>,
+    /// Shell command the handing-off agent left to send the draft
+    /// (`draftmux open --on-send`), run by the app's Send.
+    pub on_send: Option<String>,
+    /// When the app's Send last ran [`Meta::on_send`] successfully.
+    pub sent_at: Option<DateTime<Utc>>,
     /// Whether the draft was started blank in the app. A blank draft left
     /// empty is deleted rather than kept.
     pub blank: bool,
@@ -334,6 +339,10 @@ struct MetaFile {
     settings: DraftSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file: Option<LinkedFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_send: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blank: bool,
     created_at: DateTime<Utc>,
@@ -381,6 +390,8 @@ impl TryFrom<MetaFile> for Meta {
             first_draft_pending: file.first_draft_pending,
             settings: file.settings,
             file: file.file,
+            on_send: file.on_send,
+            sent_at: file.sent_at,
             blank: file.blank,
             created_at: file.created_at,
             updated_at: file.updated_at,
@@ -412,6 +423,8 @@ impl From<Meta> for MetaFile {
             first_draft_pending: meta.first_draft_pending,
             settings: meta.settings,
             file: meta.file,
+            on_send: meta.on_send,
+            sent_at: meta.sent_at,
             blank: meta.blank,
             created_at: meta.created_at,
             updated_at: meta.updated_at,

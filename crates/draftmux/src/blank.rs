@@ -26,6 +26,7 @@ pub fn create(store: &Store, settings: &Settings, env: &Env) -> Result<Draft> {
         settings: edit::session_settings(kind, &resolved),
         text: String::new(),
         file: None,
+        on_send: None,
     };
     store.create_blank(new, |draft| {
         edit::empty_session(

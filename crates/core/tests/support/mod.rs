@@ -433,5 +433,6 @@ fn new_draft(text: &str, source: Option<Source>) -> NewDraft {
         settings: Default::default(),
         text: text.to_owned(),
         file: None,
+        on_send: None,
     }
 }

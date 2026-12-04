@@ -83,6 +83,10 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Save to the file it came from",
             ),
             (
+                editor::by_platform!("⌘⇧↩", "Ctrl+Shift+Enter"),
+                "Send with the command the agent left, then archive",
+            ),
+            (
                 editor::by_platform!("⌘⇧E", "Ctrl+Shift+E"),
                 "Review the agent's changes",
             ),

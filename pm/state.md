@@ -6,10 +6,12 @@ Updated: 2026-12-02
 
 Active (children + detail in bd; run `bd show <id>`):
 
-1. `dmx-5ym` — Draftmux 1.0.0-rc.2. Detail: `/pm release view`.
+1. `dmx-5ym` — Draftmux 1.0.0-rc.2: `dmx-5ym.2` invio dal draft
+   (`--on-send`), then `dmx-qwl` merge of upstream/main, then gate
+   `dmx-5ym.1`. Detail: `/pm release view`.
 
-Parked: `dmx-qwl` upstream sync procedure · 1.0.0 final (declared in
-releases.json; gate = rc gate + no open bug beads).
+Parked: 1.0.0 final (declared in releases.json; gate = rc gate + no open
+bug beads).
 
 ## Handoff
 

@@ -60,6 +60,7 @@ mod tests {
                 settings: Default::default(),
                 text: String::new(),
                 file: None,
+                on_send: None,
             })
             .unwrap()
             .id

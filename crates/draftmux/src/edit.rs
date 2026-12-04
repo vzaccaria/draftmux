@@ -103,6 +103,7 @@ fn create(store: &Store, settings: &Settings, path: PathBuf, env: &Env) -> Resul
         settings: session_settings(kind, &resolved),
         file: Some(LinkedFile::new(&path, text.as_bytes())),
         text,
+        on_send: None,
     };
     store.create_with_session(new, |draft| {
         empty_session(

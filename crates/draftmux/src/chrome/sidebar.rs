@@ -178,7 +178,7 @@ impl Chrome {
 
     fn archive_sidebar_selection(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if let Some(id) = self.session.drafts().current_id().map(str::to_owned) {
-            self.archive(&id, window, cx);
+            self.archive(&id, "Draft archived", window, cx);
             self.focus_sidebar(window, cx);
         }
     }
@@ -599,7 +599,7 @@ impl Chrome {
                         if archived {
                             this.restore(&id, window, cx);
                         } else {
-                            this.archive(&id, window, cx);
+                            this.archive(&id, "Draft archived", window, cx);
                         }
                     }))
                     .child(svg().path(icon).size(px(14.)).text_color(palette.muted)),
@@ -698,13 +698,21 @@ impl Chrome {
                     cx.reveal_path(&row.draft.dir);
                 }
             }
-            RowAction::Archive => self.archive(id, window, cx),
+            RowAction::Archive => self.archive(id, "Draft archived", window, cx),
             RowAction::Restore => self.restore(id, window, cx),
         }
         cx.notify();
     }
 
-    fn archive(&mut self, id: &str, window: &mut gpui::Window, cx: &mut Context<Self>) {
+    /// Archives `id`, selecting its neighbour if it was selected, and
+    /// confirms with `toast`, offering to undo.
+    pub(super) fn archive(
+        &mut self,
+        id: &str,
+        toast: &'static str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         let was_current = self.session.drafts().current_id() == Some(id);
         let leaving = self
             .session
@@ -739,7 +747,7 @@ impl Chrome {
         }
         self.leaving_rows.extend(leaving);
         self.present_toast(
-            "Draft archived".into(),
+            toast.into(),
             false,
             Some(ToastUndo::Archive(id.to_owned())),
             cx,

@@ -54,6 +54,8 @@ pub struct NewDraft {
     /// The file `text` was read from, which saving writes the draft back
     /// to.
     pub file: Option<LinkedFile>,
+    /// See [`Meta::on_send`].
+    pub on_send: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +173,8 @@ impl Store {
                 first_draft_pending,
                 settings: new.settings,
                 file: new.file,
+                on_send: new.on_send,
+                sent_at: None,
                 blank,
                 created_at: now,
                 updated_at: now,
@@ -562,6 +566,7 @@ mod tests {
             settings: Default::default(),
             text: String::new(),
             file: None,
+            on_send: None,
         }
     }
 

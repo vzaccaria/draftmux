@@ -3416,6 +3416,8 @@ mod tests {
                 blank: false,
                 created_at: Default::default(),
                 updated_at: Default::default(),
+                on_send: None,
+                sent_at: None,
             },
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3603,6 +3605,8 @@ mod tests {
                 blank: false,
                 created_at: Default::default(),
                 updated_at: Default::default(),
+                on_send: None,
+                sent_at: None,
             },
         }
     }

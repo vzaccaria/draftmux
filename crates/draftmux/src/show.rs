@@ -28,8 +28,8 @@ pub struct Args {
     /// Print the absolute path of the live draft.md instead of its text.
     #[arg(long, conflicts_with = "json")]
     path: bool,
-    /// Print the ID, title, target, status, path, linked file and text as
-    /// JSON.
+    /// Print the ID, title, target, status, path, linked file, send command
+    /// and text as JSON.
     #[arg(long)]
     json: bool,
 }
@@ -43,6 +43,12 @@ struct JsonOutput<'a> {
     path: &'a Path,
     #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<FileJson<'a>>,
+    /// The command the app's Send runs (`open --on-send`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_send: Option<&'a str>,
+    /// When the app's Send ran it successfully.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sent_at: Option<chrono::DateTime<chrono::Utc>>,
     body: &'a str,
     fields: &'a markup::frontmatter::Fields,
 }
@@ -92,6 +98,8 @@ fn run(args: &Args, store: &Store, out: &mut impl Write, err: &mut impl Write) -
                 status: draft.meta.status,
                 path: &path,
                 file,
+                on_send: draft.meta.on_send.as_deref(),
+                sent_at: draft.meta.sent_at,
                 body: parsed.body,
                 fields: &parsed.fields,
             };
@@ -215,6 +223,7 @@ mod tests {
                 settings: Default::default(),
                 text: String::new(),
                 file: None,
+                on_send: None,
             })
             .unwrap();
         store.save_text(&draft.id, text).unwrap();

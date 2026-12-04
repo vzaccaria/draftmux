@@ -91,6 +91,35 @@ wordings the user rejected. Leave out tool output, file contents and draft
 text. Draftmux's agent can read files and this conversation's file for details
 the summary leaves out.
 
+### Send from Draftmux
+
+When the user wants to send the message from Draftmux, or a skill tells you
+to hand the sending over, pass `--on-send` with the shell command that sends
+it. The user presses Send (⌘⇧↩) in Draftmux, which runs the command with
+`sh -c` in the draft's directory and the user's login-shell environment:
+
+- stdin is the body without frontmatter;
+- each frontmatter field is in `DRAFTMUX_FIELD_<NAME>` (upper case, `_` for
+  anything but letters and digits: `to` is `DRAFTMUX_FIELD_TO`), unset when
+  the draft has no such field;
+- `DRAFTMUX_DRAFT_ID` is the draft's ID.
+
+Read the fields from the variables rather than writing their values into the
+command, so the user's edits to them are sent. Single-quote the command: it
+runs later, without you. When it exits 0, Draftmux archives the draft and
+quits if no other draft is open; otherwise it shows the error and keeps the
+draft.
+
+```sh
+draftmux open --target letterbox --draft-file mail.md --on-send 'letterbox draft --to "$DRAFTMUX_FIELD_TO" --subject "$DRAFTMUX_FIELD_SUBJECT" --markdown - --queue'
+```
+
+Then tell the user the draft is open and that Send in Draftmux sends it, and
+stop. You don't read it back or send it yourself: if the user later says the
+draft is done, `draftmux show --json` has `sent_at` once Send succeeded;
+without it, remind them of Send, or follow "Read it back" if they ask you to
+send it.
+
 ## Draft fields
 
 In a file for `--draft-file`, put a `title:` field for PRs and issues, or

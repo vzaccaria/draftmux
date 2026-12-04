@@ -600,6 +600,7 @@ mod tests {
                 settings: Default::default(),
                 text: String::new(),
                 file: None,
+                on_send: None,
             })
             .unwrap();
         store.save_text(&draft.id, text).unwrap();

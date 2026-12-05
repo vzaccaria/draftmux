@@ -118,7 +118,9 @@ impl ProfileCatalog {
     }
 
     pub fn omp_entry(&self, dir: &Path) -> Option<&OmpProfileEntry> {
-        self.omp_entries.iter().find(|entry| entry.profile.dir == dir)
+        self.omp_entries
+            .iter()
+            .find(|entry| entry.profile.dir == dir)
     }
 
     /// Adds a profile folder (kept in `profiles.json`) and loads it.

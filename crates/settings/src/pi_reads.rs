@@ -489,7 +489,13 @@ mod tests {
         assert_eq!(settings.thinking.as_deref(), Some("auto"));
 
         fs::write(&config, "modelRoles: [").unwrap();
-        assert!(omp_reads(&f.project).project_settings.unwrap().error.is_some());
+        assert!(
+            omp_reads(&f.project)
+                .project_settings
+                .unwrap()
+                .error
+                .is_some()
+        );
     }
 
     #[test]

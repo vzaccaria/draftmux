@@ -573,7 +573,11 @@ fn create(args: &Args, store: &Store, agents: &Agents, settings: &Settings) -> R
         Some(text) => Some(text.trim().to_owned()),
         None => None,
     };
-    if args.on_send.as_deref().is_some_and(|command| command.trim().is_empty()) {
+    if args
+        .on_send
+        .as_deref()
+        .is_some_and(|command| command.trim().is_empty())
+    {
         bail!("--on-send needs a command");
     }
     // Read before the draft exists, so a missing file creates nothing.
@@ -2119,7 +2123,9 @@ cat > /dev/null
         );
         let recorded = lines(&args_file);
         assert!(
-            recorded.windows(2).any(|pair| pair == ["--fork", session_arg]),
+            recorded
+                .windows(2)
+                .any(|pair| pair == ["--fork", session_arg]),
             "{recorded:?}"
         );
         assert!(
@@ -2133,7 +2139,10 @@ cat > /dev/null
         let profile_arg = profile.to_str().unwrap();
         for (argv, expected) in [
             ([session_arg, "--backend", "pi"], "pi can't open"),
-            ([session_arg, "--pi-agent-dir", profile_arg], "--omp-profile"),
+            (
+                [session_arg, "--pi-agent-dir", profile_arg],
+                "--omp-profile",
+            ),
         ] {
             let err = create(
                 &parse(&argv),
@@ -2212,7 +2221,15 @@ cat > /dev/null
 
         // Without a model in the settings omp starts on the profile's
         // default: the session is only a header.
-        let draft = create(&summary(), &store, &no_pi, &no_claude, &no_agy, &Settings::default()).unwrap();
+        let draft = create(
+            &summary(),
+            &store,
+            &no_pi,
+            &no_claude,
+            &no_agy,
+            &Settings::default(),
+        )
+        .unwrap();
         let file = draft.meta.omp().unwrap().session_file.clone().unwrap();
         assert!(file.starts_with(draft.session_dir()));
         let entries = session_entries(&file);
@@ -2234,7 +2251,15 @@ cat > /dev/null
         // pi starts from the summary too, though it can't open the session.
         let mut args = summary();
         args.backend = Some(BackendArg::Pi);
-        let draft = create(&args, &store, &no_pi, &no_claude, &no_agy, &Settings::default()).unwrap();
+        let draft = create(
+            &args,
+            &store,
+            &no_pi,
+            &no_claude,
+            &no_agy,
+            &Settings::default(),
+        )
+        .unwrap();
         assert!(draft.meta.pi().is_some());
     }
 
@@ -2311,10 +2336,22 @@ cat > /dev/null
             (S::Pi, None, Set::Omp, false, Ok(OmpFork)),
             (S::Pi, Some(B::Omp), Set::Pi, false, Ok(OmpFork)),
             (S::Claude, None, Set::Omp, false, Ok(OmpConvert)),
-            (S::Claude, Some(B::Omp), Set::SameAsSource, true, Ok(OmpFresh)),
+            (
+                S::Claude,
+                Some(B::Omp),
+                Set::SameAsSource,
+                true,
+                Ok(OmpFresh),
+            ),
             (S::Claude, None, Set::Pi, false, Ok(PiConvert)),
             (S::Agy, None, Set::Omp, true, Ok(OmpFresh)),
-            (S::Opencode, Some(B::Omp), Set::Omp, false, Err(OnlyOpencode(B::Omp))),
+            (
+                S::Opencode,
+                Some(B::Omp),
+                Set::Omp,
+                false,
+                Err(OnlyOpencode(B::Omp)),
+            ),
         ];
         for (source, backend, configured, summary, expected) in cases {
             let configured = (source != S::Opencode).then_some(configured);

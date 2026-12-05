@@ -220,7 +220,13 @@ fn without_compaction_keeps_the_whole_chain() {
         r#"{"type":"user","uuid":"3","parentUuid":"2","sessionId":"s","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[]}]}}"#,
         "\n",
     );
-    let session = convert(transcript.as_bytes(), Path::new("/repo"), &sonnet(), Agent::Pi).unwrap();
+    let session = convert(
+        transcript.as_bytes(),
+        Path::new("/repo"),
+        &sonnet(),
+        Agent::Pi,
+    )
+    .unwrap();
     assert_eq!(
         messages(&entries(&session)),
         [("user", "Hi"), ("assistant", r#"[Mcp__x: {"q":"a"}]"#)]

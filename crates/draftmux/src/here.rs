@@ -182,7 +182,11 @@ mod tests {
     #[test]
     fn omp_profile_from_path_wins_over_env() {
         let home = tempfile::tempdir().unwrap();
-        let file = touch(&home.path().join(".omp/profiles/work/agent/sessions/a/s.jsonl"));
+        let file = touch(
+            &home
+                .path()
+                .join(".omp/profiles/work/agent/sessions/a/s.jsonl"),
+        );
         let here = run(
             home.path(),
             &[
@@ -197,7 +201,10 @@ mod tests {
         let file = touch(&home.path().join(".omp/agent/sessions/a/s.jsonl"));
         let here = run(
             home.path(),
-            &[("PI_SESSION_ID", Path::new("x")), ("PI_SESSION_FILE", &file)],
+            &[
+                ("PI_SESSION_ID", Path::new("x")),
+                ("PI_SESSION_FILE", &file),
+            ],
         )
         .unwrap();
         assert_eq!(*here.hint(), Hint::Omp(None));
@@ -250,7 +257,10 @@ mod tests {
     fn opencode_and_antigravity_name_their_sessions_by_id() {
         let home = tempfile::tempdir().unwrap();
         let file = touch(&home.path().join("s.jsonl"));
-        let pi = [("PI_SESSION_ID", Path::new("x")), ("PI_SESSION_FILE", &file)];
+        let pi = [
+            ("PI_SESSION_ID", Path::new("x")),
+            ("PI_SESSION_FILE", &file),
+        ];
         let with = |name, id| {
             let mut vars = pi.to_vec();
             vars.push((name, Path::new(id)));
@@ -273,7 +283,10 @@ mod tests {
             ],
         )
         .unwrap_err();
-        assert!(err.to_string().contains("already a Draftmux draft"), "{err}");
+        assert!(
+            err.to_string().contains("already a Draftmux draft"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -77,7 +77,10 @@ pub fn run(mut sh: Command, request: &Request) -> Result<Option<String>> {
     let mut variables = std::collections::HashMap::new();
     for name in draft.fields.keys() {
         if let Some(other) = variables.insert(field_variable(name), name) {
-            bail!("the fields {other} and {name} would both be passed as {}", field_variable(name));
+            bail!(
+                "the fields {other} and {name} would both be passed as {}",
+                field_variable(name)
+            );
         }
     }
     sh.arg("-c")
@@ -221,12 +224,26 @@ mod tests {
     fn refuses_an_invalid_frontmatter_or_colliding_fields_without_running() {
         let dir = tempfile::tempdir().unwrap();
         let touch = "touch ran";
-        let invalid = request(dir.path(), touch, "---\nsubject: Re: Lunch\nto: Ada\n---\nbody\n");
+        let invalid = request(
+            dir.path(),
+            touch,
+            "---\nsubject: Re: Lunch\nto: Ada\n---\nbody\n",
+        );
         let err = run(Command::new("/bin/sh"), &invalid).unwrap_err();
-        assert!(err.to_string().contains("frontmatter isn't valid YAML"), "{err}");
-        let colliding = request(dir.path(), touch, "---\nreply-all: \"true\"\nreply_all: \"false\"\n---\nbody\n");
+        assert!(
+            err.to_string().contains("frontmatter isn't valid YAML"),
+            "{err}"
+        );
+        let colliding = request(
+            dir.path(),
+            touch,
+            "---\nreply-all: \"true\"\nreply_all: \"false\"\n---\nbody\n",
+        );
         let err = run(Command::new("/bin/sh"), &colliding).unwrap_err();
-        assert!(err.to_string().contains("DRAFTMUX_FIELD_REPLY_ALL"), "{err}");
+        assert!(
+            err.to_string().contains("DRAFTMUX_FIELD_REPLY_ALL"),
+            "{err}"
+        );
         assert!(!dir.path().join("ran").exists());
     }
 
@@ -261,10 +278,6 @@ mod tests {
     fn a_command_that_ignores_a_large_body_still_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         let text = "x".repeat(1 << 20);
-        run(
-            Command::new("/bin/sh"),
-            &request(dir.path(), "true", &text),
-        )
-        .unwrap();
+        run(Command::new("/bin/sh"), &request(dir.path(), "true", &text)).unwrap();
     }
 }

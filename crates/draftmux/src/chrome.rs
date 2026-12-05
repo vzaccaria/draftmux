@@ -48,8 +48,8 @@ use crate::edit;
 use crate::format::{Format, Formatter, Wrap};
 use crate::markup_view;
 use crate::selection_popover::{SelectionPopover, SelectionPopoverEvent};
-use crate::source_map::SourceMap;
 use crate::send::{self, CancelDraft, KeepDraft, SendDraft};
+use crate::source_map::SourceMap;
 use crate::update::{self, Updater};
 use draftmux_ui::file_watch;
 use draftmux_ui::menu::{MenuItem, menu_panel};
@@ -2250,9 +2250,9 @@ fn hand_over_button(
             button
                 .hover(|style| style.bg(palette.hover))
                 .active(|style| style.opacity(0.8))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.hand_over(action, window, cx)
-                }))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.hand_over(action, window, cx)),
+                )
         })
         .child(label)
         .child(

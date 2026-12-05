@@ -577,7 +577,10 @@ mod tests {
         );
         assert_eq!(r.profile.value, None);
         assert_eq!(r.model_override(), None);
-        assert_eq!(r.omp_model_override().unwrap().thinking, ThinkingLevel::Auto);
+        assert_eq!(
+            r.omp_model_override().unwrap().thinking,
+            ThinkingLevel::Auto
+        );
         assert_eq!(r.omp_selection_model.source, Source::Rule(0));
         assert_eq!(
             r.omp_draft_settings().selection_model,

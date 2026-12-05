@@ -704,7 +704,14 @@ impl MarkupStyle {
         let border_color = c(0xd0d7deff);
         let muted_color = c(0x59636eff);
         let code_background = c(0xf6f8faff);
-        let heading_scale = [22. / text_size, 18. / text_size, 16. / text_size, 1., 0.83, 0.67];
+        let heading_scale = [
+            22. / text_size,
+            18. / text_size,
+            16. / text_size,
+            1.,
+            0.83,
+            0.67,
+        ];
         // h1 to h4 have 18px above and 8px below; h5 and h6 the browser's
         // em margins.
         let heading = |level: usize| match level {
@@ -1714,9 +1721,10 @@ impl<'a> Renderer<'a> {
         };
         let margined = |block: &Block| matches!(block, Block::Code { .. } | Block::Quote(_));
         match (&self.style.margins, prev) {
-            (Some(margins), Some(prev)) => {
-                self.margin(margins, prev).1.max(self.margin(margins, block).0)
-            }
+            (Some(margins), Some(prev)) => self
+                .margin(margins, prev)
+                .1
+                .max(self.margin(margins, block).0),
             (Some(_), None) => px(0.),
             (None, _) => match block {
                 _ if prev.is_none() && separate(block) => gap,

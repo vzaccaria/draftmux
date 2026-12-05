@@ -403,7 +403,15 @@ impl SettingsWindow {
         ProfileCatalog::global(cx)
             .read(cx)
             .omp_entry(&self.omp_profile_dir(&resolved))
-            .and_then(|entry| entry.defaults.as_ref()?.as_ref().ok()?.thinking_level.clone())
+            .and_then(|entry| {
+                entry
+                    .defaults
+                    .as_ref()?
+                    .as_ref()
+                    .ok()?
+                    .thinking_level
+                    .clone()
+            })
             .as_deref()
             .and_then(ThinkingLevel::parse)
             .unwrap_or(ThinkingLevel::Medium)

@@ -261,9 +261,7 @@ impl SettingsWindow {
             );
         }
         form.push(group_title(c, "omp").into_any_element());
-        form.push(
-            group(c, vec![omp_profile_row, omp_drafting, omp_selection]).into_any_element(),
-        );
+        form.push(group(c, vec![omp_profile_row, omp_drafting, omp_selection]).into_any_element());
         form.push(group_title(c, "Claude Code").into_any_element());
         form.push(group(c, vec![claude_drafting, claude_selection]).into_any_element());
         form.push(group_title(c, "OpenCode").into_any_element());
@@ -429,10 +427,7 @@ impl SettingsWindow {
                     .child(mono(runs_with)),
                 vec![description(
                     c,
-                    format!(
-                        "{profile_name} · {}",
-                        self.source_name(profile_source, cx)
-                    ),
+                    format!("{profile_name} · {}", self.source_name(profile_source, cx)),
                 )],
                 badge(c, "Profile", BadgeKind::Pi),
             )

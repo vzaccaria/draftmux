@@ -22,9 +22,7 @@ pub fn preview(target: Target, text: &str) -> Document {
         Target::Github => markup::github::parse(text),
         Target::GithubFile => markup::github::parse_file(text),
         Target::Slack => markup::slack::parse(text),
-        Target::Rich | Target::Letterbox => {
-            markup::rich_text::pasted(&markup::github::parse(text))
-        }
+        Target::Rich | Target::Letterbox => markup::rich_text::pasted(&markup::github::parse(text)),
         Target::Plain => markup::plain::parse(text),
     }
 }
@@ -195,7 +193,8 @@ mod tests {
         assert_eq!(style.line_height, 1.5);
         assert_eq!(style.text_color, hex(0x1f2328ff));
         assert_eq!(style.link_color, hex(0x0969daff));
-        let heading_sizes = [0, 1, 2].map(|level| points(style.text_size * style.heading_scale[level]));
+        let heading_sizes =
+            [0, 1, 2].map(|level| points(style.text_size * style.heading_scale[level]));
         assert_eq!(heading_sizes, [22., 18., 16.]);
         assert_eq!(style.heading_line_height, 1.25);
         assert_eq!(style.quote_bar_width, gpui::px(3.));
@@ -206,7 +205,10 @@ mod tests {
         let chip = &style.inline_code.chip;
         assert_eq!(chip.background, hex(0xf6f8faff));
         assert_eq!(chip.radius, gpui::px(4.));
-        assert_eq!((chip.pad_x, chip.pad_top, chip.pad_bottom), (gpui::px(4.), gpui::px(1.), gpui::px(1.)));
+        assert_eq!(
+            (chip.pad_x, chip.pad_top, chip.pad_bottom),
+            (gpui::px(4.), gpui::px(1.), gpui::px(1.))
+        );
         assert_eq!(style.code_text_size, gpui::px(13.));
         assert_eq!(style.code_background, hex(0xf6f8faff));
         assert_eq!(style.code_padding, (gpui::px(12.), gpui::px(8.)));

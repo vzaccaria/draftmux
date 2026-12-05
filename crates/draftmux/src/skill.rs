@@ -560,7 +560,13 @@ mod tests {
     fn pi_alone_gets_its_own_stub() {
         let home = tempfile::tempdir().unwrap();
         let profiles = [profile(home.path(), "pi")];
-        let entries = install(None, &profiles, &home.path().join(".agents/skills"), false, None);
+        let entries = install(
+            None,
+            &profiles,
+            &home.path().join(".agents/skills"),
+            false,
+            None,
+        );
         assert_eq!(outcomes(&entries), ["pi (pi): Installed"]);
         let file = profiles[0].dir.join("skills/draftmux/SKILL.md");
         assert_eq!(fs::read_to_string(file).unwrap(), STUB);
@@ -664,7 +670,13 @@ mod tests {
         fs::create_dir_all(claude.join("skills/draftmux")).unwrap();
         let profiles = [profile(home, "pi")];
 
-        let entries = install(Some(&claude), &profiles, &home.join(".agents/skills"), false, None);
+        let entries = install(
+            Some(&claude),
+            &profiles,
+            &home.join(".agents/skills"),
+            false,
+            None,
+        );
         assert_eq!(
             outcomes(&entries),
             ["Claude Code: Taken", "pi (pi): Installed"]

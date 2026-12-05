@@ -1055,14 +1055,7 @@ mod tests {
         assert!(header.contains(r#""type":"session""#), "{header}");
         assert_eq!(
             args(&command),
-            [
-                "--mode",
-                "rpc",
-                "--resume",
-                &file,
-                "-e",
-                "/app/draftmux.ts"
-            ]
+            ["--mode", "rpc", "--resume", &file, "-e", "/app/draftmux.ts"]
         );
         assert_eq!(env(&command, "OMP_PROFILE"), Some(Some("work".into())));
         assert_eq!(env(&command, "PI_CODING_AGENT_DIR"), Some(None));

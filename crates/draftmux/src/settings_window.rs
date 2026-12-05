@@ -40,9 +40,9 @@ use draftmux_chat_ui::model_picker::{ModelList, ModelPicker, PickerEvent};
 use draftmux_ui::scrollbar::{ScrollbarState, scrollbar};
 use draftmux_ui::theme::{self, MONO, Palette};
 use menu::*;
-use shell_env::ShellEnv;
 use model_slot::*;
 use opencode_catalog::OpencodeCatalog;
+use shell_env::ShellEnv;
 use widgets::*;
 
 actions!(settings, [OpenSettings, CloseSettings]);
@@ -253,7 +253,11 @@ impl SettingsWindow {
         self.pi_reads = Some(omp_reads(&dir));
         let profile = self.omp_profile(&resolved, cx);
         let key = (dir.clone(), profile.dir.clone());
-        if self.omp_context.as_ref().is_some_and(|(read, _)| *read == key) {
+        if self
+            .omp_context
+            .as_ref()
+            .is_some_and(|(read, _)| *read == key)
+        {
             return;
         }
         self.omp_context = Some((key.clone(), OmpContext::Loading));

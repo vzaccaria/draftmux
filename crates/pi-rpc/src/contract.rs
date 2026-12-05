@@ -506,7 +506,10 @@ mod tests {
             state(Some(ThinkingLevel::High), Some("max")).as_deref(),
             Some("high")
         );
-        assert_eq!(state(Some(ThinkingLevel::Medium), None).as_deref(), Some("medium"));
+        assert_eq!(
+            state(Some(ThinkingLevel::Medium), None).as_deref(),
+            Some("medium")
+        );
         // A model that doesn't think has no level, whatever was asked.
         assert_eq!(state(None, Some("auto")), None);
     }

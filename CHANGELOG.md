@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## vz-v1.0.0-rc.2 (2026-12-05)
 
 - Fixed: drafts and selection replies on omp now load your configured omp
   extensions, such as privacy guards, instead of running without them.

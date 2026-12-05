@@ -225,6 +225,22 @@ mod tests {
         );
     }
 
+    /// The frontmatter `letterbox compose` writes: single-quoted values with
+    /// `''` for a quote, an empty attach and a reply id in angle brackets.
+    #[test]
+    fn passes_a_letterbox_compose_frontmatter_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "---\nto: 'Dan O''Brien <dan at example>'\nsubject: 'Re: [PAC] esame #1'\nattach: ''\nreply: '<id-2 at example>'\nreply_all: true\n---\nGrazie.\n";
+        let command = r#"cat > body.md; printf '[%s]\n' "$DRAFTMUX_FIELD_TO" "$DRAFTMUX_FIELD_SUBJECT" "$DRAFTMUX_FIELD_ATTACH" "$DRAFTMUX_FIELD_REPLY" "$DRAFTMUX_FIELD_REPLY_ALL" > env"#;
+        run(Command::new("/bin/sh"), &request(dir.path(), command, text)).unwrap();
+        let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("body.md"), "Grazie.\n");
+        assert_eq!(
+            read("env"),
+            "[Dan O'Brien <dan at example>]\n[Re: [PAC] esame #1]\n[]\n[<id-2 at example>]\n[true]\n"
+        );
+    }
+
     #[test]
     fn refuses_an_invalid_frontmatter_or_colliding_fields_without_running() {
         let dir = tempfile::tempdir().unwrap();

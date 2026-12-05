@@ -111,7 +111,7 @@ the message. The user then picks one of three actions in Draftmux:
 - **Send** (⌘⇧↩) runs the command with `DRAFTMUX_ACTION=send`;
 - **Keep as Draft** (⌘⇧S) runs it with `DRAFTMUX_ACTION=draft`, for a
   message left unsent at its destination;
-- **Cancel** (⌘.) runs nothing and hides Draftmux; the draft stays open
+- **Cancel** (⌘⇧.) runs nothing and hides Draftmux; the draft stays open
   there.
 
 The command runs with `sh -c` in the draft's directory and the user's

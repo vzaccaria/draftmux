@@ -94,6 +94,9 @@ const PANE_SLIDE: Duration = Duration::from_millis(200);
 const RESIZE_SAVE_DELAY: Duration = Duration::from_millis(300);
 /// Origin of the close button; vertically centres the buttons in the toolbar.
 pub const TRAFFIC_LIGHT_POSITION: Point<Pixels> = point(px(20.), px(19.));
+/// How long the result of Send or Keep as Draft shows before the app quits,
+/// when no other draft is open.
+const QUIT_AFTER_HAND_OVER: Duration = Duration::from_millis(2500);
 /// How often relative times in the sidebar are redrawn.
 const CLOCK_TICK: Duration = Duration::from_secs(30);
 
@@ -1778,6 +1781,18 @@ impl Chrome {
             draft.meta.cwd.clone(),
             draft.meta.is_mrkdwn(),
         );
+        // The text must be the user's, settled: not half rewritten by the
+        // agent, nor holding changes under review.
+        if self.session.writing() {
+            self.show_error("Wait for the agent to finish writing the draft", cx);
+            cx.notify();
+            return;
+        }
+        if self.review.is_some() {
+            self.show_error("Finish reviewing the agent's changes first", cx);
+            cx.notify();
+            return;
+        }
         if let Err(err) = self.session.flush() {
             self.show_error(format!("Couldn't send: {err:#}"), cx);
             cx.notify();
@@ -1839,8 +1854,8 @@ impl Chrome {
         };
         let now = Utc::now();
         if let Err(err) = self.store.update_meta(&id, |meta| match action {
-            send::Action::Send => meta.sent_at = Some(now),
-            send::Action::Draft => meta.kept_at = Some(now),
+            send::Action::Send => (meta.sent_at, meta.kept_at) = (Some(now), None),
+            send::Action::Draft => (meta.sent_at, meta.kept_at) = (None, Some(now)),
         }) {
             eprintln!("draftmux: recording what draft {id}'s command did: {err:#}");
         }
@@ -1859,8 +1874,17 @@ impl Chrome {
             .rows()
             .iter()
             .all(|row| row.draft.meta.is_sample());
-        if none_left && self.flush_before_exit(cx) {
-            cx.quit();
+        // Quits once the toast with the command's result has been read.
+        if none_left {
+            self.sending = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(QUIT_AFTER_HAND_OVER).await;
+                this.update(cx, |this, cx| {
+                    if this.flush_before_exit(cx) {
+                        cx.quit();
+                    }
+                })
+                .ok();
+            }));
         }
         cx.notify();
     }

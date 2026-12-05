@@ -60,6 +60,26 @@ pub struct Request {
 /// its result for the user; a failure quotes the end of what it printed.
 pub fn run(mut sh: Command, request: &Request) -> Result<Option<String>> {
     let draft = markup::frontmatter::parse(&request.text);
+    // A frontmatter the parser rejects reads as body: the command would get
+    // no fields and the headers as text.
+    if draft.body_offset == 0
+        && request
+            .text
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim_end() == "---")
+    {
+        bail!(
+            "the draft's frontmatter isn't valid YAML; quote values that contain \
+             ':', '#', '[' or quotes"
+        );
+    }
+    let mut variables = std::collections::HashMap::new();
+    for name in draft.fields.keys() {
+        if let Some(other) = variables.insert(field_variable(name), name) {
+            bail!("the fields {other} and {name} would both be passed as {}", field_variable(name));
+        }
+    }
     sh.arg("-c")
         .arg(&request.command)
         .current_dir(&request.cwd)
@@ -181,6 +201,33 @@ mod tests {
         );
         let silent = request(dir.path(), "true", "body");
         assert_eq!(run(Command::new("/bin/sh"), &silent).unwrap(), None);
+    }
+
+    #[test]
+    fn passes_a_letterbox_frontmatter_as_letterbox_reads_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "---\nsubject: \"Re: Lunch\"\nto: \"Ada <ada at example>\"\ncc:\nattach: |\n  /tmp/a.pdf\n  /tmp/b.pdf\nreply: \"<id-1 at example>\"\nreply_all: false\n---\n\nSee you.\n";
+        let command = r#"cat > body.md; printf '[%s]\n' "$DRAFTMUX_FIELD_SUBJECT" "$DRAFTMUX_FIELD_CC" "$DRAFTMUX_FIELD_ATTACH" "$DRAFTMUX_FIELD_REPLY" "$DRAFTMUX_FIELD_REPLY_ALL" > env"#;
+        run(Command::new("/bin/sh"), &request(dir.path(), command, text)).unwrap();
+        let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("body.md"), "\nSee you.\n");
+        assert_eq!(
+            read("env"),
+            "[Re: Lunch]\n[]\n[/tmp/a.pdf\n/tmp/b.pdf\n]\n[<id-1 at example>]\n[false]\n"
+        );
+    }
+
+    #[test]
+    fn refuses_an_invalid_frontmatter_or_colliding_fields_without_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let touch = "touch ran";
+        let invalid = request(dir.path(), touch, "---\nsubject: Re: Lunch\nto: Ada\n---\nbody\n");
+        let err = run(Command::new("/bin/sh"), &invalid).unwrap_err();
+        assert!(err.to_string().contains("frontmatter isn't valid YAML"), "{err}");
+        let colliding = request(dir.path(), touch, "---\nreply-all: \"true\"\nreply_all: \"false\"\n---\nbody\n");
+        let err = run(Command::new("/bin/sh"), &colliding).unwrap_err();
+        assert!(err.to_string().contains("DRAFTMUX_FIELD_REPLY_ALL"), "{err}");
+        assert!(!dir.path().join("ran").exists());
     }
 
     #[test]

@@ -118,9 +118,16 @@ runs later, without you. When it exits 0, Draftmux shows the last line it
 printed, archives the draft and quits if no other draft is open; otherwise it
 shows the error and keeps the draft.
 
+For email sent from Letterbox, the command is `letterbox outbox submit`, and
+`letterbox skill` gives the whole rule (fields, replies, attachments); follow
+it rather than writing your own command:
+
 ```sh
-draftmux open --target letterbox --draft-file mail.md --on-send 'if [ "$DRAFTMUX_ACTION" = send ]; then set -- --queue; fi; letterbox draft --to "$DRAFTMUX_FIELD_TO" --subject "$DRAFTMUX_FIELD_SUBJECT" --markdown - "$@"'
+draftmux open --target letterbox --draft-file mail.md --on-send 'letterbox outbox submit'
 ```
+
+Quote frontmatter values that contain `:`, `#`, `[` or quotes: Draftmux
+refuses to run the command when the frontmatter isn't valid YAML.
 
 Then tell the user the draft is open and that Send or Keep as Draft in
 Draftmux finishes it, and stop. You don't read it back or send it yourself:

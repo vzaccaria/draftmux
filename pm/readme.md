@@ -34,7 +34,17 @@ toolchain pinned in `rust-toolchain.toml`.
 
 - Follow `AGENTS.md` validation rules: no workspace-wide builds/tests.
 - Hooks: `just install-hooks`; pre-commit needs `git-format-staged` and
-  formats staged Rust (never run `cargo fmt` by hand).
+  formats staged Rust (never run `cargo fmt` by hand). While
+  `core.hooksPath` points to `.beads/hooks` that hook doesn't run: format
+  once with `cargo fmt --all` in a commit of its own, when the user agrees.
 - Releases: `pm/release-policy.md` (tags `vz-v*`, local install only). Until
   `dmx-eru.1` lands, `release.yml` (`v*`) would also fire on `vz-v*` tags.
 - `bd` DB syncs to `origin` via Dolt remote; `.beads/` is git-excluded.
+- Upstream sync (`raine/draftmux`): at every upstream release and before
+  every fork rc. `git merge --no-ff upstream/main` on a `merge/upstream-*`
+  branch in a separate worktree, never a rebase; size it first with
+  `git merge-tree --name-only HEAD upstream/main`. Keep the fork's identity
+  files and omp code, moved into upstream's structure; drafts on disk must
+  still load (storage round-trip test). Then scoped tests, one omp smoke,
+  the omp prompt cache check, and fast-forward `main`. Never push upstream's
+  `v*` tags.

@@ -13,33 +13,63 @@ use draftmux_storage::{FileSave, Store};
 
 /// Write a draft back to the file it was opened from.
 #[derive(clap::Args, Debug)]
-#[command(group(ArgGroup::new("draft").args(["id", "source"])))]
+#[command(group(
+    ArgGroup::new("draft").args(["id", "source", "opencode_session", "agy_conversation"])
+))]
 pub struct Args {
     /// Draft ID, as printed by `draftmux open`.
     id: Option<String>,
     /// Session file the draft was handed off from, as passed to `draftmux
     /// open`. If several drafts match, the most recently active one is saved.
-    /// Without an ID or `--source`, the session `draftmux` is called from.
+    /// Without any of these, the session `draftmux` is called from.
     #[arg(long, value_name = "SESSION_FILE")]
     source: Option<PathBuf>,
+    /// opencode session the draft was handed off from, as passed to
+    /// `draftmux open --opencode-session`. If several drafts match, the most
+    /// recently active one is saved.
+    #[arg(long, value_name = "ID")]
+    opencode_session: Option<String>,
+    /// Antigravity conversation the draft was handed off from, as passed to
+    /// `draftmux open --agy-conversation`. If several drafts match, the most
+    /// recently active one is saved.
+    #[arg(long, value_name = "ID")]
+    agy_conversation: Option<String>,
     /// Write the file even if it was changed or removed since the draft last
     /// read or wrote it.
     #[arg(long)]
     overwrite: bool,
 }
 
+impl Args {
+    fn lookup(&self) -> Option<crate::show::Lookup<'_>> {
+        crate::show::Lookup::new(
+            self.id.as_deref(),
+            self.source.as_deref(),
+            self.opencode_session.as_deref(),
+            self.agy_conversation.as_deref(),
+        )
+    }
+}
+
 /// Runs the command against the default drafts directory.
 pub fn main(args: Args) -> Result<()> {
     let mut args = args;
-    if args.id.is_none() && args.source.is_none() {
-        args.source = Some(crate::here::current()?.file);
+    if args.lookup().is_none() {
+        match crate::here::current()? {
+            crate::here::Here::File { file, .. } => args.source = Some(file),
+            crate::here::Here::Opencode(id) => args.opencode_session = Some(id),
+            crate::here::Here::Agy(id) => args.agy_conversation = Some(id),
+        }
     }
     let store = Store::open_default()?;
     run(&args, &store, &mut io::stdout().lock(), &mut io::stderr())
 }
 
 fn run(args: &Args, store: &Store, out: &mut impl Write, err: &mut impl Write) -> Result<()> {
-    let draft = crate::show::resolve(args.id.as_deref(), args.source.as_deref(), store, err)?;
+    let lookup = args
+        .lookup()
+        .expect("main fills --source when no draft is named");
+    let draft = crate::show::resolve(lookup, store, err)?;
     let Some(file) = &draft.meta.file else {
         bail!("draft {} wasn't opened from a file", draft.id);
     };
@@ -85,22 +115,25 @@ mod tests {
 
     fn create(store: &Store, file: Option<LinkedFile>) -> String {
         store
-            .create(NewDraft {
-                target: Target::GithubFile,
-                title: String::new(),
-                source: Some(Source {
-                    kind: SourceKind::Pi,
-                    path: std::path::absolute("/s/a.jsonl").unwrap(),
-                }),
-                cwd: "/tmp/repo".into(),
-                backend: Backend::pi("/tmp/.pi/agent"),
-                note: None,
-                summary: None,
-                settings: Default::default(),
-                text: "old\n".into(),
-                file,
-                on_send: None,
-            })
+            .create(
+                NewDraft {
+                    target: Target::GithubFile,
+                    title: String::new(),
+                    source: Some(Source {
+                        kind: SourceKind::Pi,
+                        path: std::path::absolute("/s/a.jsonl").unwrap(),
+                        session_id: None,
+                    }),
+                    cwd: "/tmp/repo".into(),
+                    note: None,
+                    summary: None,
+                    settings: Default::default(),
+                    text: "old\n".into(),
+                    file,
+                    on_send: None,
+                },
+                Backend::pi("/tmp/.pi/agent"),
+            )
             .unwrap()
             .id
     }

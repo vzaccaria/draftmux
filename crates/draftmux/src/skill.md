@@ -18,11 +18,12 @@ draft, they either say so in the same conversation or run the skill again:
 Run every command below outside any shell sandbox: they start the Draftmux
 app and reach it through a local socket, which a sandbox can block.
 
-`draftmux open` and `draftmux show` find this conversation's session file
-themselves, and an omp (oh-my-pi) session continues on omp, in the omp
-profile that wrote it, and a pi session in its pi profile. If they report
-that they can't find the session, report the error to the user. Don't guess
-the session file and pass it by other means.
+`draftmux open`, `draftmux show` and `draftmux save` find this conversation's
+session themselves: a pi, omp (oh-my-pi) or Claude Code session file, an
+opencode session or a Google Antigravity conversation. An omp session
+continues on omp, in the omp profile that wrote it, and a pi session in its
+pi profile. If they report that they can't find the session, report the
+error to the user. Don't guess the session and pass it by other means.
 
 ## Hand off
 
@@ -38,16 +39,24 @@ draftmux open --target github --note 'PR description for the retry change'
   when the user hasn't said where the message goes; Draftmux then uses its
   default for the directory.
 - `--backend`: leave it out unless the user names the agent the draft should
-  run on, then pass `--backend claude` or `--backend pi`. Also pass
-  `--backend pi` when `open` reports that Claude Code can't be used and the
-  user still wants the draft. In an omp session `open` already continues on
-  omp; don't pass `--backend` there.
+  run on, then pass `--backend claude`, `--backend pi` or `--backend agy`
+  (Google Antigravity). An Antigravity draft always starts from a summary:
+  with `--backend agy`, follow "Summary hand-off" below. Also pass
+  `--backend pi` when `open` reports that Claude Code or Antigravity can't be
+  used and the user still wants the draft. In an omp session `open` already
+  continues on omp; don't pass `--backend` there. A draft from an opencode
+  session always runs on opencode; don't pass `--backend` for one. A draft
+  from a Google Antigravity session can also run on opencode with
+  `--backend opencode`.
 - `--note`: a short phrase naming the message, such as `'reply to Maya about
   the flaky CI job'`. Draftmux's agent already has this conversation's
   context, so don't restate or outline it. Single-quote it; write `'` as
   `'\''`.
 
 {{handoff}}
+
+From a Google Antigravity session, always follow "Summary hand-off" below:
+Draftmux can't read an Antigravity conversation, so `open` needs a summary.
 
 When the message is already written in a file, such as a draft the user asked
 you to write earlier, pass `--draft-file <path>` instead of `--note`. The
@@ -88,8 +97,10 @@ Keep what the message needs: where it goes and who reads it, what it is for,
 the facts and decisions its content relies on (with exact names, numbers,
 paths and links), the user's stated preferences on tone and wording, and
 wordings the user rejected. Leave out tool output, file contents and draft
-text. Draftmux's agent can read files and this conversation's file for details
-the summary leaves out.
+text. Draftmux's agent can read files for details the summary leaves out,
+and from pi, omp or Claude Code also this conversation's file. From opencode or
+Antigravity it can't read this conversation at all, so the summary must hold
+everything the message needs from it.
 
 ### Send from Draftmux
 

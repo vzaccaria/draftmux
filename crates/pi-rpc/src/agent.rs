@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use draftmux_agent::Content;
 use futures::channel::{mpsc, oneshot};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -26,7 +27,7 @@ use crate::protocol::{
 /// environment; the agent adds arguments, cwd and the variables below.
 pub type CommandFactory = Arc<dyn Fn() -> Command + Send + Sync>;
 
-/// The agent a draft's process runs. oh-my-pi (`omp`) speaks pi's RPC
+/// The agent a pi-protocol process runs. oh-my-pi (`omp`) speaks pi's RPC
 /// protocol, but takes other flags, keeps its own sessions and has named
 /// profiles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -66,35 +67,43 @@ impl Flavor {
     }
 }
 
-/// Everything needed to start a draft's pi process.
+/// Everything needed to start a pi or omp process.
 pub struct LaunchSpec {
     pub command: CommandFactory,
     /// pi, or omp with the command running `omp`.
     pub flavor: Flavor,
-    /// The draft's session file (`PiSession::session_file` or
-    /// `OmpSession::session_file` in storage).
+    /// The session file (`PiSession::session_file` or
+    /// `OmpSession::session_file` in storage for a draft).
     pub session_file: PathBuf,
+    /// The working directory.
+    pub cwd: PathBuf,
+    /// The profile, set as [`Flavor::set_profile`] sets it.
+    pub agent_dir: PathBuf,
+    /// Off runs pi with `--no-context-files`.
+    pub context_files: bool,
+    /// Runs the bundled extension in draft mode. Without it, pi runs with
+    /// only what `command` adds, such as a host's own `-e` extensions and
+    /// `--tools`.
+    pub draft: Option<DraftExtension>,
+}
+
+/// What the bundled extension needs to run pi on a draft.
+pub struct DraftExtension {
     /// The bundled `pi-extension/draftmux.ts`.
     pub extension: PathBuf,
-    /// The draft's working directory.
-    pub cwd: PathBuf,
-    /// The draft's profile, set as [`Flavor::set_profile`] sets it.
-    pub agent_dir: PathBuf,
     pub draft_path: PathBuf,
     pub instructions: Option<String>,
     /// For a draft started from a summary, the message that carries it
     /// (`draftmux_agent::summary_message`).
     pub summary: Option<String>,
-    /// Off runs pi with `--no-context-files`.
-    pub context_files: bool,
 }
 
 impl LaunchSpec {
-    /// `pi --mode rpc --session <file> -e <ext>` with the environment the
-    /// bundled extension reads (see `pi-extension/README.md`). omp runs as
-    /// `omp --mode rpc --resume <file> --model <provider/id>`: it resumes
-    /// only a session file with a header, written here when the file is
-    /// missing or empty, and exits when it can't restore the session's
+    /// `pi --mode rpc --session <file>`, and for a draft `-e <ext>` with the
+    /// environment the bundled extension reads (see `pi-extension/README.md`).
+    /// omp runs as `omp --mode rpc --resume <file> --model <provider/id>`: it
+    /// resumes only a session file with a header, written here when the file
+    /// is missing or empty, and exits when it can't restore the session's
     /// model, so the model the session is on is passed when it names one.
     fn command(&self) -> Result<Command, Error> {
         let mut command = (self.command)();
@@ -119,18 +128,24 @@ impl LaunchSpec {
         if !self.context_files {
             command.arg("--no-context-files");
         }
-        draft_process(
-            &mut command,
-            &DraftProcess {
-                flavor: &self.flavor,
-                extension: &self.extension,
-                cwd: &self.cwd,
-                agent_dir: &self.agent_dir,
-                draft_path: &self.draft_path,
-                instructions: self.instructions.as_deref(),
-                summary: self.summary.as_deref(),
-            },
-        );
+        match &self.draft {
+            Some(draft) => draft_process(
+                &mut command,
+                &DraftProcess {
+                    flavor: &self.flavor,
+                    extension: &draft.extension,
+                    cwd: &self.cwd,
+                    agent_dir: &self.agent_dir,
+                    draft_path: &draft.draft_path,
+                    instructions: draft.instructions.as_deref(),
+                    summary: draft.summary.as_deref(),
+                },
+            ),
+            None => {
+                command.current_dir(&self.cwd);
+                self.flavor.set_profile(&mut command, &self.agent_dir);
+            }
+        }
         Ok(command)
     }
 }
@@ -203,7 +218,7 @@ pub enum AgentEvent {
     /// leave it twice in the session.
     Crashed {
         error: String,
-        failed_turn: Option<String>,
+        failed_turn: Option<Vec<Content>>,
     },
 }
 
@@ -320,7 +335,7 @@ enum Waiter {
 /// handled, or the run it started settles.
 struct Turn {
     id: String,
-    text: String,
+    content: Vec<Content>,
     started: bool,
     /// pi ignores an abort that arrives before its run exists, so it is sent
     /// again on `agent_start`.
@@ -471,6 +486,15 @@ impl Agent {
         &self,
         text: String,
     ) -> impl Future<Output = Result<Disposition, Error>> + Send + use<> {
+        self.prompt_content(Content::text(text))
+    }
+
+    /// Like [`Agent::prompt`], for text and images. The text parts are sent
+    /// as one message, joined by newlines, and the images after it.
+    pub fn prompt_content(
+        &self,
+        content: Vec<Content>,
+    ) -> impl Future<Output = Result<Disposition, Error>> + Send + use<> {
         let rx = (|| {
             let mut inner = self.shared.lock();
             let live = self.shared.ensure_live(&mut inner)?;
@@ -478,12 +502,18 @@ impl Agent {
                 return Err(Error::Busy);
             }
             let command = protocol::Command::Prompt {
-                message: text.clone(),
+                message: draftmux_agent::content_text(&content),
+                images: draftmux_agent::content_images(&content)
+                    .map(|image| protocol::ImageContent {
+                        data: image.data.clone(),
+                        mime_type: image.media_type.clone(),
+                    })
+                    .collect(),
             };
             let (id, rx) = self.shared.call(live, &command)?;
             live.turn = Some(Turn {
                 id,
-                text,
+                content,
                 started: false,
                 abort_requested: false,
             });
@@ -890,7 +920,7 @@ fn on_message(shared: &Weak<Shared>, generation: u64, message: Message) {
             }
             shared.emit(AgentEvent::Crashed {
                 error,
-                failed_turn: live.turn.map(|turn| turn.text),
+                failed_turn: live.turn.map(|turn| turn.content),
             });
             return;
         }
@@ -982,13 +1012,15 @@ mod tests {
             command: Arc::new(|| Command::new("agent")),
             flavor,
             session_file: dir.join("session/s.jsonl"),
-            extension: PathBuf::from("/app/draftmux.ts"),
             cwd: dir.to_path_buf(),
             agent_dir: PathBuf::from("/home/.omp/profiles/work/agent"),
-            draft_path: dir.join("draft.md"),
-            instructions: None,
-            summary: None,
             context_files: true,
+            draft: Some(DraftExtension {
+                extension: PathBuf::from("/app/draftmux.ts"),
+                draft_path: dir.join("draft.md"),
+                instructions: None,
+                summary: None,
+            }),
         }
     }
 
@@ -1075,6 +1107,25 @@ mod tests {
         );
         assert_eq!(env(&command, "OMP_PROFILE"), Some(None));
         assert_eq!(env(&command, "PI_PROFILE"), Some(None));
+    }
+
+    #[test]
+    fn omp_without_a_draft_runs_its_profile_without_the_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = spec(
+            dir.path(),
+            Flavor::Omp {
+                profile: Some("work".into()),
+            },
+        );
+        spec.draft = None;
+        let file = spec.session_file.to_str().unwrap().to_owned();
+        let command = spec.command().unwrap();
+        assert_eq!(args(&command), ["--mode", "rpc", "--resume", &file]);
+        assert_eq!(command.get_current_dir(), Some(dir.path()));
+        assert_eq!(env(&command, "OMP_PROFILE"), Some(Some("work".into())));
+        assert_eq!(env(&command, "PI_EDIT_VARIANT"), None);
+        assert_eq!(env(&command, "DRAFTMUX_MODE"), None);
     }
 
     #[test]

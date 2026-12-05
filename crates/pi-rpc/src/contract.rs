@@ -60,10 +60,10 @@ impl contract::Agent for PiAgent {
 
     fn prompt(
         &self,
-        text: String,
+        content: Vec<contract::Content>,
     ) -> future::BoxFuture<'static, Result<contract::Prompted, contract::Error>> {
         self.agent
-            .prompt(text)
+            .prompt_content(content)
             .map(|reply| {
                 reply.map_err(error).map(|disposition| match disposition {
                     Disposition::Started | Disposition::Queued => contract::Prompted::Running,
@@ -233,7 +233,7 @@ fn events_from(event: AgentEvent) -> Vec<contract::Event> {
                     error: error_message,
                 },
                 Event::MessageStart { message } => match role(&message) {
-                    "user" => E::UserMessage(content_text(&message["content"], "\n")),
+                    "user" => E::UserMessage(user_content(&message["content"])),
                     "assistant" => E::AssistantStarted,
                     _ => return Vec::new(),
                 },
@@ -332,7 +332,7 @@ fn history(messages: &[Value]) -> contract::History {
         .iter()
         .filter_map(|message| {
             Some(match role(message) {
-                "user" => contract::Message::User(content_text(&message["content"], "\n")),
+                "user" => contract::Message::User(user_content(&message["content"])),
                 "assistant" => contract::Message::Assistant {
                     text: content_text(&message["content"], "\n\n"),
                     tool_calls: message["content"]
@@ -403,6 +403,25 @@ fn content_text(content: &Value, separator: &str) -> String {
             .collect::<Vec<_>>()
             .join(separator),
         _ => String::new(),
+    }
+}
+
+/// The text and image blocks of a user message's `content`, in order.
+fn user_content(content: &Value) -> Vec<contract::Content> {
+    match content {
+        Value::String(text) => contract::Content::text(text.as_str()),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block["type"].as_str()? {
+                "text" => Some(contract::Content::Text(block["text"].as_str()?.to_owned())),
+                "image" => Some(contract::Content::Image(contract::Image {
+                    media_type: block["mimeType"].as_str()?.to_owned(),
+                    data: block["data"].as_str()?.to_owned(),
+                })),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -532,7 +551,7 @@ mod tests {
         writeln!(s, "busy={}", t.busy).unwrap();
         for (i, item) in t.items.iter().enumerate() {
             match item {
-                Item::User { text, quotes } => writeln!(s, "{i} user {text:?} {quotes:?}"),
+                Item::User { text, quotes, .. } => writeln!(s, "{i} user {text:?} {quotes:?}"),
                 Item::Assistant { doc } => writeln!(s, "{i} assistant {doc:?}"),
                 Item::Failure { error, retry } => writeln!(s, "{i} failure {error:?} {retry:?}"),
                 Item::Notice(text) => writeln!(s, "{i} notice {text:?}"),
@@ -585,7 +604,7 @@ mod tests {
         let mut t = Transcript::default();
         let now = Instant::now();
         let mut out = format!("# live {name}\n");
-        t.sent(prompt.into(), draft.into());
+        t.sent(contract::Content::text(prompt), draft.into());
         let mut last = snapshot(&t);
         out.push_str("## sent\n");
         out.push_str(&last);
@@ -625,7 +644,7 @@ mod tests {
     fn crash() -> String {
         let mut t = Transcript::default();
         let now = Instant::now();
-        t.sent("go".into(), String::new());
+        t.sent(contract::Content::text("go"), String::new());
         let events = [
             AgentEvent::Pi(Event::ToolExecutionStart {
                 tool_call_id: "1".into(),
@@ -634,7 +653,7 @@ mod tests {
             }),
             AgentEvent::Crashed {
                 error: "pi exited".into(),
-                failed_turn: Some("go".into()),
+                failed_turn: Some(contract::Content::text("go")),
             },
         ];
         for event in events.into_iter().flat_map(events_from) {
@@ -725,6 +744,32 @@ mod tests {
             let diff = similar_lines(expected, &actual);
             panic!("transcripts differ:\n{diff}");
         }
+    }
+
+    #[test]
+    fn user_images_are_kept_in_order() {
+        let message = serde_json::json!({"role": "user", "content": [
+            {"type": "text", "text": "Fix this:"},
+            {"type": "image", "data": "iVBOR", "mimeType": "image/png"}]});
+        let content = vec![
+            contract::Content::Text("Fix this:".into()),
+            contract::Content::Image(contract::Image {
+                media_type: "image/png".into(),
+                data: "iVBOR".into(),
+            }),
+        ];
+        assert_eq!(
+            history(&[
+                message.clone(),
+                serde_json::json!({"role": "custom", "customType": CONTEXT_TYPE}),
+            ])
+            .messages,
+            [contract::Message::User(content.clone())]
+        );
+        assert_eq!(
+            events_from(AgentEvent::Pi(Event::MessageStart { message })),
+            [contract::Event::UserMessage(content)]
+        );
     }
 
     #[test]

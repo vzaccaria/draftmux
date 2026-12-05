@@ -207,6 +207,7 @@ impl Script {
             Some(Source {
                 kind: SourceKind::Pi,
                 path: "/home/u/.pi/sessions/source.jsonl".into(),
+                session_id: None,
             }),
         )
     }
@@ -216,7 +217,7 @@ impl Script {
     pub fn blank(&mut self) -> String {
         let id = self
             .store
-            .create_blank(new_draft("", None), |draft| Ok(draft.meta.backend.clone()))
+            .create_blank(new_draft("", None), |_| Ok(pi()))
             .unwrap()
             .id;
         self.session.drafts_mut().refresh();
@@ -237,7 +238,7 @@ impl Script {
     }
 
     fn create(&mut self, text: &str, source: Option<Source>) -> String {
-        let id = self.store.create(new_draft(text, source)).unwrap().id;
+        let id = self.store.create(new_draft(text, source), pi()).unwrap().id;
         self.session.drafts_mut().refresh();
         id
     }
@@ -421,13 +422,16 @@ impl Script {
     }
 }
 
+fn pi() -> draftmux_storage::Backend {
+    draftmux_storage::Backend::pi("/tmp/.pi/agent")
+}
+
 fn new_draft(text: &str, source: Option<Source>) -> NewDraft {
     NewDraft {
         target: Target::Github,
         title: String::new(),
         source,
         cwd: "/home/u/code/app".into(),
-        backend: draftmux_storage::Backend::pi("/tmp/.pi/agent"),
         note: None,
         summary: None,
         settings: Default::default(),

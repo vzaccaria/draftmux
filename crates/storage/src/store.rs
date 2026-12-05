@@ -42,8 +42,6 @@ pub struct NewDraft {
     pub title: String,
     pub source: Option<Source>,
     pub cwd: PathBuf,
-    /// The backend the draft is pinned to, before its session exists.
-    pub backend: Backend,
     pub note: Option<String>,
     /// See [`Meta::summary`].
     pub summary: Option<String>,
@@ -66,6 +64,23 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub fn draft_path(&self) -> PathBuf {
+        self.dir.join(DRAFT_FILE)
+    }
+
+    pub fn session_dir(&self) -> PathBuf {
+        self.dir.join(SESSION_DIR)
+    }
+}
+
+/// A draft's directory while [`Store::create_with_session`] creates its
+/// session, before `meta.json` exists.
+#[derive(Debug, Clone)]
+pub struct DraftDir {
+    pub dir: PathBuf,
+}
+
+impl DraftDir {
     pub fn draft_path(&self) -> PathBuf {
         self.dir.join(DRAFT_FILE)
     }
@@ -117,19 +132,21 @@ impl Store {
     }
 
     /// Creates `<id>/` with `draft.md` and `session/`, then writes
-    /// `meta.json` last so a scan never lists a half-created draft.
-    pub fn create(&self, new: NewDraft) -> Result<Draft> {
-        self.create_with_session(new, |draft| Ok(draft.meta.backend.clone()))
+    /// `meta.json` last so a scan never lists a half-created draft. The
+    /// draft runs on `backend`, whose session needs nothing in the draft
+    /// directory.
+    pub fn create(&self, new: NewDraft, backend: Backend) -> Result<Draft> {
+        self.create_with_session(new, |_| Ok(backend))
     }
 
-    /// Like [`Store::create`], but `session` creates the draft's session
-    /// before `meta.json` is written, and returns the backend with it in
-    /// place of [`NewDraft::backend`]. If it fails, or returns a backend
-    /// `meta.json` can't hold, the draft directory is removed.
+    /// Like [`Store::create`], but `session` creates the draft's session in
+    /// its directory before `meta.json` is written, and returns the backend
+    /// the draft runs on. If it fails, or returns a backend `meta.json`
+    /// can't hold, the draft directory is removed.
     pub fn create_with_session(
         &self,
         new: NewDraft,
-        session: impl FnOnce(&Draft) -> Result<Backend>,
+        session: impl FnOnce(&DraftDir) -> Result<Backend>,
     ) -> Result<Draft> {
         self.create_draft(new, false, session)
     }
@@ -139,7 +156,7 @@ impl Store {
     pub fn create_blank(
         &self,
         new: NewDraft,
-        session: impl FnOnce(&Draft) -> Result<Backend>,
+        session: impl FnOnce(&DraftDir) -> Result<Backend>,
     ) -> Result<Draft> {
         self.create_draft(new, true, session)
     }
@@ -148,55 +165,58 @@ impl Store {
         &self,
         new: NewDraft,
         blank: bool,
-        session: impl FnOnce(&Draft) -> Result<Backend>,
+        session: impl FnOnce(&DraftDir) -> Result<Backend>,
     ) -> Result<Draft> {
         let id = uuid::Uuid::now_v7().to_string();
-        let dir = self.root.join(&id);
-        let session_dir = dir.join(SESSION_DIR);
+        let staged = DraftDir {
+            dir: self.root.join(&id),
+        };
+        let session_dir = staged.session_dir();
         std::fs::create_dir_all(&session_dir)
             .with_context(|| format!("creating {}", session_dir.display()))?;
         let now = Utc::now();
         let first_draft_pending = new.source.is_some() && new.text.is_empty();
-        let mut draft = Draft {
-            id,
-            dir,
-            meta: Meta {
-                target: new.target,
-                syntax: Some(Syntax::Markdown),
-                status: Status::Active,
-                title: new.title,
-                source: new.source,
-                cwd: new.cwd,
-                backend: new.backend,
-                note: new.note,
-                summary: new.summary,
-                first_draft_pending,
-                settings: new.settings,
-                file: new.file,
-                on_send: new.on_send,
-                sent_at: None,
-                kept_at: None,
-                blank,
-                created_at: now,
-                updated_at: now,
-            },
-        };
-        let result = atomic::write(&draft.draft_path(), new.text.as_bytes())
-            .and_then(|()| session(&draft))
+        let result = atomic::write(&staged.draft_path(), new.text.as_bytes())
+            .and_then(|()| session(&staged))
             .and_then(|backend| {
-                draft.meta.backend = backend;
-                write_meta(&draft.dir, &draft.meta)
+                let meta = Meta {
+                    target: new.target,
+                    syntax: Some(Syntax::Markdown),
+                    status: Status::Active,
+                    title: new.title,
+                    source: new.source,
+                    cwd: new.cwd,
+                    backend,
+                    note: new.note,
+                    summary: new.summary,
+                    first_draft_pending,
+                    settings: new.settings,
+                    file: new.file,
+                    on_send: new.on_send,
+                    sent_at: None,
+                    kept_at: None,
+                    blank,
+                    created_at: now,
+                    updated_at: now,
+                };
+                write_meta(&staged.dir, &meta).map(|()| meta)
             });
-        if let Err(err) = result {
-            if let Err(remove) = std::fs::remove_dir_all(&draft.dir) {
-                eprintln!(
-                    "draftmux: couldn't remove the unfinished draft {}: {remove}",
-                    draft.dir.display()
-                );
+        match result {
+            Ok(meta) => Ok(Draft {
+                id,
+                dir: staged.dir,
+                meta,
+            }),
+            Err(err) => {
+                if let Err(remove) = std::fs::remove_dir_all(&staged.dir) {
+                    eprintln!(
+                        "draftmux: couldn't remove the unfinished draft {}: {remove}",
+                        staged.dir.display()
+                    );
+                }
+                Err(err)
             }
-            return Err(err);
         }
-        Ok(draft)
     }
 
     pub fn load(&self, id: &str) -> Result<Draft> {
@@ -559,9 +579,9 @@ mod tests {
             source: Some(Source {
                 kind: SourceKind::Pi,
                 path: "/tmp/source session.jsonl".into(),
+                session_id: None,
             }),
             cwd: "/tmp/repo".into(),
-            backend: Backend::pi("/tmp/.pi/agent"),
             note: None,
             summary: None,
             settings: Default::default(),
@@ -569,6 +589,10 @@ mod tests {
             file: None,
             on_send: None,
         }
+    }
+
+    fn pi() -> Backend {
+        Backend::pi("/tmp/.pi/agent")
     }
 
     fn set_updated(store: &Store, id: &str, minutes: i64) {
@@ -598,7 +622,7 @@ mod tests {
     fn create_lays_out_directory_and_load_reads_it_back() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path().join("drafts"));
-        let draft = store.create(new_draft("PR body")).unwrap();
+        let draft = store.create(new_draft("PR body"), pi()).unwrap();
 
         assert!(draft.session_dir().is_dir());
         assert_eq!(std::fs::read_to_string(draft.draft_path()).unwrap(), "");
@@ -614,7 +638,7 @@ mod tests {
     fn overlapping_meta_updates_keep_both_changes() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path().join("drafts"));
-        let id = store.create(new_draft("PR body")).unwrap().id;
+        let id = store.create(new_draft("PR body"), pi()).unwrap().id;
         let read = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -641,7 +665,7 @@ mod tests {
     fn history_is_empty_until_saved_and_reads_back() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let draft = store.create(new_draft("a")).unwrap();
+        let draft = store.create(new_draft("a"), pi()).unwrap();
         assert_eq!(store.history(&draft.id).unwrap(), History::default());
 
         let history = History {
@@ -660,15 +684,18 @@ mod tests {
     fn handed_off_drafts_start_with_the_first_draft_pending() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let handed_off = store.create(new_draft("a")).unwrap();
+        let handed_off = store.create(new_draft("a"), pi()).unwrap();
         assert!(handed_off.meta.source.is_some());
         assert!(handed_off.meta.first_draft_pending);
 
         let sample = store
-            .create(NewDraft {
-                source: None,
-                ..new_draft("b")
-            })
+            .create(
+                NewDraft {
+                    source: None,
+                    ..new_draft("b")
+                },
+                pi(),
+            )
             .unwrap();
         assert!(!sample.meta.first_draft_pending);
 
@@ -689,7 +716,7 @@ mod tests {
                 let file = draft.session_dir().join("s.jsonl");
                 std::fs::write(&file, "")?;
                 Ok(Backend::Pi(PiSession {
-                    agent_dir: draft.meta.pi().unwrap().agent_dir.clone(),
+                    agent_dir: "/tmp/.pi/agent".into(),
                     session_file: Some(file),
                 }))
             })
@@ -703,8 +730,8 @@ mod tests {
         assert_eq!(store.load(&draft.id).unwrap().meta, draft.meta);
     }
 
-    fn claude_session(session_id: uuid::Uuid) -> Backend {
-        Backend::Claude(ClaudeSession {
+    fn claude_session(session_id: uuid::Uuid) -> ClaudeSession {
+        ClaudeSession {
             session_id,
             transcript: None,
             config_dir: None,
@@ -712,7 +739,7 @@ mod tests {
             model: None,
             effort: None,
             selection_model: None,
-        })
+        }
     }
 
     #[test]
@@ -720,18 +747,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
         let session_id = uuid::Uuid::now_v7();
-        let new = NewDraft {
-            backend: claude_session(session_id),
-            ..new_draft("a")
-        };
         let draft = store
-            .create_with_session(new, |draft| {
-                let Backend::Claude(claude) = &draft.meta.backend else {
-                    bail!("not Claude");
-                };
+            .create_with_session(new_draft("a"), |draft| {
                 Ok(Backend::Claude(ClaudeSession {
                     transcript: Some(draft.session_dir().join(format!("{session_id}.jsonl"))),
-                    ..claude.clone()
+                    ..claude_session(session_id)
                 }))
             })
             .unwrap();
@@ -771,11 +791,11 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 
         // Nor can an update write one.
-        let draft = store.create(new_draft("b")).unwrap();
+        let draft = store.create(new_draft("b"), pi()).unwrap();
         let before = std::fs::read(draft.dir.join(META_FILE)).unwrap();
         let err = store
             .update_meta(&draft.id, |meta| {
-                meta.backend = claude_session(session_id);
+                meta.backend = Backend::Claude(claude_session(session_id));
                 meta.settings.selection_model = Some(crate::ModelChoice {
                     provider: "anthropic".into(),
                     model_id: "claude-haiku-5-5".into(),
@@ -851,7 +871,7 @@ mod tests {
     fn save_text_writes_body_and_bumps_activity() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let draft = store.create(new_draft("a")).unwrap();
+        let draft = store.create(new_draft("a"), pi()).unwrap();
         set_updated(&store, &draft.id, 0);
         let before = store.load(&draft.id).unwrap().meta.updated_at;
 
@@ -865,7 +885,7 @@ mod tests {
     fn new_drafts_record_their_syntax() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let draft = store.create(new_draft("a")).unwrap();
+        let draft = store.create(new_draft("a"), pi()).unwrap();
         assert_eq!(
             store.load(&draft.id).unwrap().meta.syntax,
             Some(Syntax::Markdown)
@@ -877,11 +897,14 @@ mod tests {
         let path = dir.join("README.md");
         std::fs::write(&path, contents).unwrap();
         let draft = store
-            .create(NewDraft {
-                text: contents.to_owned(),
-                file: Some(LinkedFile::new(&path, contents.as_bytes())),
-                ..new_draft("a")
-            })
+            .create(
+                NewDraft {
+                    text: contents.to_owned(),
+                    file: Some(LinkedFile::new(&path, contents.as_bytes())),
+                    ..new_draft("a")
+                },
+                pi(),
+            )
             .unwrap();
         (draft, path)
     }
@@ -959,10 +982,13 @@ mod tests {
         let link = root.path().join("README.md");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let draft = store
-            .create(NewDraft {
-                file: Some(LinkedFile::new(&link, b"old\n")),
-                ..new_draft("a")
-            })
+            .create(
+                NewDraft {
+                    file: Some(LinkedFile::new(&link, b"old\n")),
+                    ..new_draft("a")
+                },
+                pi(),
+            )
             .unwrap();
 
         store.save_to_file(&draft.id, "new\n", false).unwrap();
@@ -976,7 +1002,7 @@ mod tests {
     fn save_to_file_needs_a_linked_file() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let draft = store.create(new_draft("a")).unwrap();
+        let draft = store.create(new_draft("a"), pi()).unwrap();
         let err = store.save_to_file(&draft.id, "x", true).unwrap_err();
         assert_eq!(err.to_string(), "the draft wasn't opened from a file");
     }
@@ -985,7 +1011,7 @@ mod tests {
     fn convert_text_keeps_a_backup_and_resumes_from_it() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let draft = store.create(new_draft("a")).unwrap();
+        let draft = store.create(new_draft("a"), pi()).unwrap();
         store
             .update_meta(&draft.id, |meta| meta.syntax = None)
             .unwrap();
@@ -1013,7 +1039,7 @@ mod tests {
         assert_eq!(meta.updated_at, before.updated_at);
         assert_eq!(store.load(&draft.id).unwrap().meta, meta);
 
-        let fresh = store.create(new_draft("b")).unwrap();
+        let fresh = store.create(new_draft("b"), pi()).unwrap();
         store.save_text(&fresh.id, "x").unwrap();
         store
             .convert_text(
@@ -1034,9 +1060,9 @@ mod tests {
     fn scan_sorts_by_activity_and_list_excludes_archived() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let a = store.create(new_draft("a")).unwrap().id;
-        let b = store.create(new_draft("b")).unwrap().id;
-        let c = store.create(new_draft("c")).unwrap().id;
+        let a = store.create(new_draft("a"), pi()).unwrap().id;
+        let b = store.create(new_draft("b"), pi()).unwrap().id;
+        let c = store.create(new_draft("c"), pi()).unwrap().id;
         set_updated(&store, &a, 2);
         set_updated(&store, &b, 3);
         set_updated(&store, &c, 1);
@@ -1059,8 +1085,8 @@ mod tests {
     fn scan_skips_non_drafts_and_reports_bad_meta() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
-        let good = store.create(new_draft("good")).unwrap().id;
-        let bad = store.create(new_draft("bad")).unwrap();
+        let good = store.create(new_draft("good"), pi()).unwrap().id;
+        let bad = store.create(new_draft("bad"), pi()).unwrap();
         std::fs::write(bad.dir.join(META_FILE), "{ not json").unwrap();
 
         std::fs::create_dir(root.path().join("half-created")).unwrap();
@@ -1145,10 +1171,10 @@ mod tests {
         let blank = store
             .create_blank(new_draft(""), |draft| {
                 std::fs::write(draft.session_dir().join("s.jsonl"), "{}\n")?;
-                Ok(draft.meta.backend.clone())
+                Ok(pi())
             })
             .unwrap();
-        let kept = store.create(new_draft("Kept")).unwrap();
+        let kept = store.create(new_draft("Kept"), pi()).unwrap();
         assert!(blank.meta.blank && !kept.meta.blank);
         assert!(store.load(&blank.id).unwrap().meta.blank);
 
@@ -1186,5 +1212,62 @@ mod tests {
         for id in ["", "..", "../x", "a/b", "/etc", "A"] {
             assert!(store.load(id).is_err(), "{id:?} accepted");
         }
+    }
+
+    /// A fork draft as the app writes it: on omp, from an omp session, for
+    /// Letterbox, with a send command already run. A build must read it and
+    /// write it back unchanged, or the fork's drafts vanish or lose their
+    /// send state on the next save.
+    #[cfg(unix)]
+    #[test]
+    fn fork_drafts_on_omp_for_letterbox_round_trip_unchanged() {
+        const META: &str = r#"{
+  "target": "letterbox",
+  "syntax": "markdown",
+  "status": "active",
+  "title": "Reply to the committee",
+  "source": {
+    "kind": "omp",
+    "path": "/Users/me/.omp/agent/sessions/-x/2026-12-04T18-08-53-350Z_01a2423e.jsonl"
+  },
+  "cwd": "/Users/me/notes",
+  "backend": {
+    "kind": "omp",
+    "agent_dir": "/Users/me/.omp/agent",
+    "session_file": "/Users/me/drafts/01a24249/session/2026-12-04T18-20-53-227Z_01a24249.jsonl"
+  },
+  "summary": "What the reply needs.",
+  "settings": {
+    "context_files": true
+  },
+  "file": {
+    "path": "/var/folders/T/apre.DRvqk5m10x.md",
+    "sha256": "a9bfafe6a16811e37d728165cef336dd58994d25442b9bcd306553574cb35eb5"
+  },
+  "on_send": "letterbox send --draft /var/folders/T/apre.DRvqk5m10x.md",
+  "sent_at": "2026-12-04T18:30:00Z",
+  "kept_at": "2026-12-04T18:25:00Z",
+  "created_at": "2026-12-04T18:20:53.228356Z",
+  "updated_at": "2026-12-04T18:22:52.900944Z"
+}
+"#;
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        let id = "01a24249-a86b-724b-b82b-74c083b74c3f";
+        let dir = root.path().join(id);
+        std::fs::create_dir_all(dir.join(SESSION_DIR)).unwrap();
+        std::fs::write(dir.join(DRAFT_FILE), "Hello").unwrap();
+        std::fs::write(dir.join(META_FILE), META).unwrap();
+
+        let scan = store.scan().unwrap();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let meta = &scan.drafts.iter().find(|d| d.id == id).unwrap().meta;
+        assert_eq!(meta.target, Target::Letterbox);
+        assert_eq!(meta.source.as_ref().unwrap().kind, SourceKind::Omp);
+        assert!(meta.omp().is_some());
+        assert!(meta.on_send.is_some() && meta.sent_at.is_some() && meta.kept_at.is_some());
+
+        store.update_meta(id, |_| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(META_FILE)).unwrap(), META);
     }
 }

@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 futures = "0.3"
 markup = { path = "../markup" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

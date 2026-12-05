@@ -1,0 +1,25 @@
+[package]
+name = "draftmux-opencode-rpc"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+draftmux-agent = { path = "../agent" }
+draftmux-process = { path = "../process" }
+futures = "0.3"
+getrandom = "0.3"
+serde_json = "1.0.154"
+# Loopback HTTP only: no TLS, compression or proxies.
+ureq = { version = "3", default-features = false }
+
+# Scripted stand-in for `opencode serve` used by the integration tests.
+[[bin]]
+name = "fake-opencode"
+path = "src/bin/fake-opencode.rs"
+test = false
+doc = false
+
+[dev-dependencies]
+tempfile = "3.27.0"

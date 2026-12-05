@@ -22,7 +22,8 @@ pub use config::{CONFIG_DIR_VAR, CONFIG_FILES, config_dir, prepare_config_dir};
 pub use history::{Edit, History};
 pub use linked::{FileSave, FileState, sha256};
 pub use meta::{
-    Backend, ClaudeFork, ClaudeSession, DraftSettings, LinkedFile, Meta, ModelChoice, OmpSession,
-    PiSession, Source, SourceKind, Status, Syntax, Target,
+    AgySession, Backend, ClaudeFork, ClaudeSession, DraftSettings, LinkedFile, Meta, ModelChoice,
+    OmpSession, OpencodeBoundary, OpencodeFork, OpencodeModel, OpencodeSession, PiSession, Source,
+    SourceKind, Status, Syntax, Target, is_agy_conversation_id, is_opencode_session_id,
 };
-pub use store::{DATA_DIR_VAR, Draft, NewDraft, Scan, Store, by_activity, data_dir};
+pub use store::{DATA_DIR_VAR, Draft, DraftDir, NewDraft, Scan, Store, by_activity, data_dir};

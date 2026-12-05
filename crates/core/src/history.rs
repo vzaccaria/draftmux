@@ -299,19 +299,21 @@ mod tests {
 
     fn draft(store: &Store) -> String {
         store
-            .create(draftmux_storage::NewDraft {
-                target: draftmux_storage::Target::Slack,
-                title: String::new(),
-                source: None,
-                cwd: "/home/u/code/app".into(),
-                backend: draftmux_storage::Backend::pi("/tmp/.pi/agent"),
-                note: None,
-                summary: None,
-                settings: Default::default(),
-                text: String::new(),
-                file: None,
-                on_send: None,
-            })
+            .create(
+                draftmux_storage::NewDraft {
+                    target: draftmux_storage::Target::Slack,
+                    title: String::new(),
+                    source: None,
+                    cwd: "/home/u/code/app".into(),
+                    note: None,
+                    summary: None,
+                    settings: Default::default(),
+                    text: String::new(),
+                    file: None,
+                    on_send: None,
+                },
+                draftmux_storage::Backend::pi("/tmp/.pi/agent"),
+            )
             .unwrap()
             .id
     }

@@ -4,7 +4,7 @@
 
 use std::fmt::Write;
 
-use draftmux_agent::{History, Message, Stop, ToolKind};
+use draftmux_agent::{Content, History, Image, Message, Stop, ToolKind, content_text};
 use draftmux_claude_rpc::{history, transcript};
 
 fn read(bytes: &[u8], boundary: Option<&str>) -> History {
@@ -16,7 +16,7 @@ fn render(history: &History) -> String {
     let mut out = format!("earlier {}\n", history.earlier);
     for message in &history.messages {
         match message {
-            Message::User(text) => writeln!(out, "user: {}", first_line(text)),
+            Message::User(content) => writeln!(out, "user: {}", first_line(&content_text(content))),
             Message::Assistant {
                 text,
                 tool_calls,
@@ -202,4 +202,48 @@ fn context_is_the_latest_usage_or_what_compaction_left() {
     assert_eq!(read(before.as_bytes(), None).context, Some(24177));
     let after = [user, assistant, boundary, summary].join("\n");
     assert_eq!(read(after.as_bytes(), None).context, Some(10563));
+}
+
+#[test]
+fn prompt_images_are_kept_and_stop_hook_feedback_is_left_out() {
+    // Shapes recorded from Claude Code 2.1.325: an image prompt, then the
+    // feedback of a Stop hook that blocked, which Claude marks as meta.
+    let user = serde_json::json!({"parentUuid": null, "isSidechain": false, "type": "user",
+        "uuid": "u1", "sessionId": "s", "message": {"role": "user", "content": [
+            {"type": "text", "text": "<draftmux-context>\nTarget platform: Slack\n</draftmux-context>"},
+            {"type": "text", "text": "What colour is this?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBOR"}}]}});
+    let assistant = serde_json::json!({"parentUuid": "u1", "isSidechain": false,
+        "type": "assistant", "uuid": "a1", "sessionId": "s", "message": {"id": "m1",
+            "role": "assistant", "content": [{"type": "text", "text": "Red"}],
+            "stop_reason": "end_turn"}});
+    let feedback = serde_json::json!({"parentUuid": "a1", "isSidechain": false, "type": "user",
+        "isMeta": true, "uuid": "f1", "sessionId": "s", "message": {"role": "user",
+            "content": "Stop hook feedback:\nScene error at t=1.2"}});
+    let image_only = serde_json::json!({"parentUuid": "f1", "isSidechain": false, "type": "user",
+        "uuid": "u2", "sessionId": "s", "message": {"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}}]}});
+    let bytes = format!("{user}\n{assistant}\n{feedback}\n{image_only}\n");
+    let history = read(bytes.as_bytes(), None);
+    let image = |media_type: &str, data: &str| {
+        Content::Image(Image {
+            media_type: media_type.into(),
+            data: data.into(),
+        })
+    };
+    assert_eq!(
+        history.messages,
+        [
+            Message::User(vec![
+                Content::Text("What colour is this?".into()),
+                image("image/png", "iVBOR"),
+            ]),
+            Message::Assistant {
+                text: "Red".into(),
+                tool_calls: vec![],
+                stop: Stop::Completed,
+            },
+            Message::User(vec![image("image/jpeg", "/9j/")]),
+        ]
+    );
 }

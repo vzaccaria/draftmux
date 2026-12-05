@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use draftmux_pi_rpc::ModelOverride;
-use draftmux_storage::Target;
+use draftmux_storage::{OpencodeModel, Target};
 use serde::{Deserialize, Serialize};
 
 pub use matching::{expand_home, tilde_path};
@@ -120,25 +120,31 @@ pub struct Scope {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub drafting_model: Option<DraftingModel>,
+    pub drafting_model: Option<DraftingModel<ModelOverride>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection_model: Option<SelectionModel>,
+    pub selection_model: Option<SelectionModel<ModelOverride>>,
     /// The model of drafts on Claude Code.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub claude_drafting_model: Option<ClaudeDraftingModel>,
+    pub claude_drafting_model: Option<DraftingModel<String>>,
     /// The selection model of drafts on Claude Code.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub claude_selection_model: Option<ClaudeSelectionModel>,
+    pub claude_selection_model: Option<SelectionModel<String>>,
     /// omp profile folder (`~/.omp/agent` or
     /// `~/.omp/profiles/<name>/agent`), `~` collapsed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub omp_profile: Option<PathBuf>,
     /// The model of drafts on omp.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub omp_drafting_model: Option<DraftingModel>,
+    pub omp_drafting_model: Option<DraftingModel<ModelOverride>>,
     /// The selection model of drafts on omp.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub omp_selection_model: Option<SelectionModel>,
+    pub omp_selection_model: Option<SelectionModel<ModelOverride>>,
+    /// The model of drafts on opencode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode_drafting_model: Option<DraftingModel<OpencodeModel>>,
+    /// The selection model of drafts on opencode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opencode_selection_model: Option<SelectionModel<OpencodeModel>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<DraftBackend>,
     /// What a handed-off draft starts from.
@@ -187,6 +193,8 @@ impl Rule {
             s.omp_profile.is_some(),
             s.omp_drafting_model.is_some(),
             s.omp_selection_model.is_some(),
+            s.opencode_drafting_model.is_some(),
+            s.opencode_selection_model.is_some(),
             s.backend.is_some(),
             s.handoff.is_some(),
             s.target.is_some(),
@@ -199,17 +207,19 @@ impl Rule {
     }
 }
 
-/// The model a new draft starts on.
+/// The model a new draft starts on, where `M` is how its agent names a
+/// model: pi's model and thinking level, a Claude Code `--model` alias such
+/// as `sonnet`, or an opencode model with its variant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DraftingModel {
+pub enum DraftingModel<M> {
     /// Continue on the source session's model, keeping its prompt cache.
     Session,
-    Model(ModelOverride),
+    Model(M),
 }
 
-impl DraftingModel {
-    pub fn model(&self) -> Option<&ModelOverride> {
+impl<M> DraftingModel<M> {
+    pub fn model(&self) -> Option<&M> {
         match self {
             DraftingModel::Session => None,
             DraftingModel::Model(model) => Some(model),
@@ -217,17 +227,17 @@ impl DraftingModel {
     }
 }
 
-/// The model selection actions run on.
+/// The model selection actions run on, named as in [`DraftingModel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SelectionModel {
-    /// Whatever the draft's session runs on, keeping its prompt cache.
+pub enum SelectionModel<M> {
+    /// The draft session's model, keeping its prompt cache.
     Drafting,
-    Model(ModelOverride),
+    Model(M),
 }
 
-impl SelectionModel {
-    pub fn model(&self) -> Option<&ModelOverride> {
+impl<M> SelectionModel<M> {
+    pub fn model(&self) -> Option<&M> {
         match self {
             SelectionModel::Drafting => None,
             SelectionModel::Model(model) => Some(model),
@@ -246,6 +256,9 @@ pub enum DraftBackend {
     SameAsSource,
     /// oh-my-pi (`omp`), in the omp profile the settings choose.
     Omp,
+    /// Google Antigravity's `agy`, starting fresh from a summary of the
+    /// source session.
+    Agy,
 }
 
 /// What a handed-off draft starts from.
@@ -257,44 +270,6 @@ pub enum Handoff {
     /// A fresh session given a summary the handing-off agent writes, and
     /// the path of the source's transcript for details it leaves out.
     Summary,
-}
-
-/// The model a new draft on Claude Code starts on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClaudeDraftingModel {
-    /// Continue on the source session's model, keeping its prompt cache.
-    Session,
-    /// A model as Claude Code's `--model` takes it, such as `sonnet`.
-    Model(String),
-}
-
-impl ClaudeDraftingModel {
-    pub fn model(&self) -> Option<&str> {
-        match self {
-            ClaudeDraftingModel::Session => None,
-            ClaudeDraftingModel::Model(model) => Some(model),
-        }
-    }
-}
-
-/// The model selection actions run on in drafts on Claude Code.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClaudeSelectionModel {
-    /// The draft's model.
-    Drafting,
-    /// A model as Claude Code's `--model` takes it, such as `haiku`.
-    Model(String),
-}
-
-impl ClaudeSelectionModel {
-    pub fn model(&self) -> Option<&str> {
-        match self {
-            ClaudeSelectionModel::Drafting => None,
-            ClaudeSelectionModel::Model(model) => Some(model),
-        }
-    }
 }
 
 impl Settings {
@@ -417,10 +392,10 @@ mod tests {
     fn backend_and_claude_drafting_model_round_trip() {
         let mut settings = Settings::default();
         settings.defaults.backend = Some(DraftBackend::SameAsSource);
-        settings.defaults.claude_drafting_model = Some(ClaudeDraftingModel::Session);
+        settings.defaults.claude_drafting_model = Some(DraftingModel::Session);
         let mut rule = Rule::new("~/work".into());
         rule.scope.backend = Some(DraftBackend::Pi);
-        rule.scope.claude_drafting_model = Some(ClaudeDraftingModel::Model("opus".into()));
+        rule.scope.claude_drafting_model = Some(DraftingModel::Model("opus".into()));
         settings.directories.push(rule);
         let dir = tempfile::tempdir().unwrap();
         settings.save(dir.path()).unwrap();
@@ -448,6 +423,108 @@ mod tests {
             !json.contains("backend") && !json.contains("claude_drafting"),
             "{json}"
         );
+    }
+
+    #[test]
+    fn model_fields_keep_their_json() {
+        let mut settings = Settings::default();
+        let d = &mut settings.defaults;
+        d.drafting_model = Some(DraftingModel::Session);
+        d.selection_model = Some(SelectionModel::Drafting);
+        d.claude_drafting_model = Some(DraftingModel::Session);
+        d.claude_selection_model = Some(SelectionModel::Drafting);
+        d.opencode_drafting_model = Some(DraftingModel::Session);
+        d.opencode_selection_model = Some(SelectionModel::Drafting);
+        let mut rule = Rule::new("~/work".into());
+        let s = &mut rule.scope;
+        s.drafting_model = Some(DraftingModel::Model(ModelOverride {
+            provider: "anthropic".into(),
+            model_id: "claude-opus-5-5".into(),
+            thinking: ThinkingLevel::Xhigh,
+        }));
+        s.selection_model = Some(SelectionModel::Model(ModelOverride {
+            provider: "openai".into(),
+            model_id: "gpt-6".into(),
+            thinking: ThinkingLevel::Off,
+        }));
+        s.claude_drafting_model = Some(DraftingModel::Model("opus".into()));
+        s.claude_selection_model = Some(SelectionModel::Model("claude-x".into()));
+        s.opencode_drafting_model = Some(DraftingModel::Model(OpencodeModel {
+            provider: "anthropic".into(),
+            id: "big".into(),
+            variant: Some("high".into()),
+        }));
+        s.opencode_selection_model = Some(SelectionModel::Model(OpencodeModel {
+            provider: "openai".into(),
+            id: "small".into(),
+            variant: None,
+        }));
+        settings.directories.push(rule);
+        let expected = r#"{
+  "defaults": {
+    "drafting_model": "session",
+    "selection_model": "drafting",
+    "claude_drafting_model": "session",
+    "claude_selection_model": "drafting",
+    "opencode_drafting_model": "session",
+    "opencode_selection_model": "drafting"
+  },
+  "directories": [
+    {
+      "path": "~/work",
+      "drafting_model": {
+        "model": {
+          "provider": "anthropic",
+          "model_id": "claude-opus-5-5",
+          "thinking": "xhigh"
+        }
+      },
+      "selection_model": {
+        "model": {
+          "provider": "openai",
+          "model_id": "gpt-6",
+          "thinking": "off"
+        }
+      },
+      "claude_drafting_model": {
+        "model": "opus"
+      },
+      "claude_selection_model": {
+        "model": "claude-x"
+      },
+      "opencode_drafting_model": {
+        "model": {
+          "provider": "anthropic",
+          "id": "big",
+          "variant": "high"
+        }
+      },
+      "opencode_selection_model": {
+        "model": {
+          "provider": "openai",
+          "id": "small"
+        }
+      }
+    }
+  ]
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        settings.save(dir.path()).unwrap();
+        let json = std::fs::read_to_string(Settings::path(dir.path())).unwrap();
+        assert_eq!(json, expected);
+        assert_eq!(Settings::load(dir.path()).unwrap(), settings);
+
+        // Each field takes only its own follow value.
+        for bad in [
+            r#"{"defaults":{"drafting_model":"drafting"}}"#,
+            r#"{"defaults":{"selection_model":"session"}}"#,
+            r#"{"defaults":{"claude_drafting_model":"drafting"}}"#,
+            r#"{"defaults":{"opencode_selection_model":"session"}}"#,
+            r#"{"defaults":{"drafting_model":{"model":{"provider":"a","model_id":"b","thinking":"huge"}}}}"#,
+        ] {
+            assert!(serde_json::from_str::<Settings>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

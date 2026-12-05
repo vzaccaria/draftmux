@@ -1,49 +1,12 @@
-//! Complete-option previews from the agent's one-shot JSON event stream:
-//! pi's or omp's events, or Claude Code's stream-json frames.
+//! Complete-option previews and the result from a call's
+//! [`Event`]s, whichever agent reported them.
 
 use std::time::Instant;
 
-use draftmux_claude_rpc::Reply;
-use serde_json::Value;
+use draftmux_agent::generation::{Event, Stop, Usage};
 
+/// The most reply text a call takes.
 const MAX_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum Agent {
-    #[default]
-    Pi,
-    /// oh-my-pi, whose events are pi's but end with `agent_end`.
-    Omp,
-    Claude,
-}
-
-impl Agent {
-    /// The agent a draft on `backend` runs on.
-    pub fn of(backend: &draftmux_storage::Backend) -> Self {
-        match backend {
-            draftmux_storage::Backend::Pi(_) => Agent::Pi,
-            draftmux_storage::Backend::Omp(_) => Agent::Omp,
-            draftmux_storage::Backend::Claude(_) => Agent::Claude,
-        }
-    }
-
-    /// The agent a process of `flavor` runs.
-    pub fn of_flavor(flavor: &draftmux_pi_rpc::Flavor) -> Self {
-        match flavor {
-            draftmux_pi_rpc::Flavor::Pi => Agent::Pi,
-            draftmux_pi_rpc::Flavor::Omp { .. } => Agent::Omp,
-        }
-    }
-
-    /// The agent's name in messages.
-    pub fn name(self) -> &'static str {
-        match self {
-            Agent::Pi => "pi",
-            Agent::Omp => "omp",
-            Agent::Claude => "Claude Code",
-        }
-    }
-}
 
 /// What the reply holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,15 +23,19 @@ impl Default for Format {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Stream {
-    agent: Agent,
+    /// The agent's name in messages.
+    name: &'static str,
     format: Format,
-    line: Vec<u8>,
+    /// Whether to preview; an agent that answers in one piece doesn't.
+    previews: bool,
     text: String,
     shown: Vec<String>,
     result: Option<Result<Vec<String>, String>>,
     settled: bool,
+    /// The result is the agent's last word on the request, which says more
+    /// than how its process exited.
+    last_word: bool,
     /// When the first reply started, and when its first text arrived.
     replied: Option<Instant>,
     wrote: Option<Instant>,
@@ -77,58 +44,46 @@ pub(super) struct Stream {
     thought: usize,
 }
 
-/// The tokens a reply took, as the agent reported them. Input that was
-/// neither read from nor written to the prompt cache is `input`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Usage {
-    pub input: u64,
-    pub cache_read: u64,
-    pub cache_write: u64,
-    pub output: u64,
-}
-
-impl Usage {
-    /// From `usage` with the agent's names for the counts: input, cache
-    /// read, cache write and output. `None` when it reports no input.
-    fn read(usage: &Value, [input, read, write, output]: [&str; 4]) -> Option<Self> {
-        let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-        usage[input].is_u64().then(|| Self {
-            input: count(input),
-            cache_read: count(read),
-            cache_write: count(write),
-            output: count(output),
-        })
+impl Default for Stream {
+    fn default() -> Self {
+        Self::new("pi", Format::default(), true)
     }
 }
 
 impl Stream {
-    pub fn new(agent: Agent, format: Format) -> Self {
+    pub fn new(name: &'static str, format: Format, previews: bool) -> Self {
         Self {
-            agent,
+            name,
             format,
-            ..Self::default()
+            previews,
+            text: String::new(),
+            shown: Vec::new(),
+            result: None,
+            settled: false,
+            last_word: false,
+            replied: None,
+            wrote: None,
+            usage: None,
+            thought: 0,
         }
     }
 
-    pub fn feed(
+    pub fn event(
         &mut self,
-        bytes: &[u8],
+        event: Event,
         preview: &mut impl FnMut(Vec<String>),
     ) -> Result<(), String> {
-        let name = self.agent.name();
-        for part in bytes.split_inclusive(|b| *b == b'\n') {
-            if self.line.len() + part.len() > MAX_BYTES {
-                return Err(format!("{name}'s selection event was too large"));
-            }
-            self.line.extend_from_slice(part);
-            if part.last() == Some(&b'\n') {
-                let event: Value = serde_json::from_slice(&self.line)
-                    .map_err(|_| format!("{name} printed an invalid selection event"))?;
-                self.line.clear();
-                match self.agent {
-                    Agent::Pi | Agent::Omp => self.event(event, preview)?,
-                    Agent::Claude => self.claude_event(&event, preview)?,
-                }
+        match event {
+            Event::Reset => self.reset(preview),
+            Event::Thinking => self.thought += 1,
+            Event::Text(text) => self.text(&text, preview)?,
+            Event::Usage(usage) => self.usage = usage,
+            Event::Reply(reply) => self.reply(reply.map(Some), preview),
+            Event::Settled => self.settled = true,
+            Event::Done(reply) => {
+                self.reply(reply, preview);
+                self.settled = true;
+                self.last_word = true;
             }
         }
         Ok(())
@@ -151,11 +106,12 @@ impl Stream {
         self.usage
     }
 
-    /// The error the agent reported, if any, which says more than its exit
-    /// status. Claude Code exits non-zero after reporting a failed login.
+    /// The error in the agent's last word on the request, if any, which says
+    /// more than its exit status: Claude Code exits non-zero after reporting
+    /// a failed login.
     pub fn reported_error(&self) -> Option<String> {
-        match (&self.result, self.agent) {
-            (Some(Err(error)), Agent::Claude) => Some(error.clone()),
+        match &self.result {
+            Some(Err(error)) if self.last_word => Some(error.clone()),
             _ => None,
         }
     }
@@ -164,10 +120,7 @@ impl Stream {
     /// text so far.
     fn text(&mut self, text: &str, preview: &mut impl FnMut(Vec<String>)) -> Result<(), String> {
         if self.text.len() + text.len() > MAX_BYTES {
-            return Err(format!(
-                "{}'s selection reply was too large",
-                self.agent.name()
-            ));
+            return Err(format!("{}'s selection reply was too large", self.name));
         }
         self.text.push_str(text);
         self.wrote.get_or_insert_with(Instant::now);
@@ -179,9 +132,29 @@ impl Stream {
         Ok(())
     }
 
+    /// A reply ended with `reply`, its text or, `None`, the text streamed.
+    fn reply(
+        &mut self,
+        reply: Result<Option<String>, Stop>,
+        preview: &mut impl FnMut(Vec<String>),
+    ) {
+        let name = self.name;
+        let result = match reply {
+            Ok(Some(text)) => self.parse(&text),
+            Ok(None) => self.parse(&self.text),
+            Err(Stop::Truncated) => Err(format!("{name}'s selection reply was truncated")),
+            Err(Stop::Cancelled) => Err(format!("{name}'s selection request was cancelled")),
+            Err(Stop::Refused) => Err(format!("{name} refused the selection request")),
+            Err(Stop::Unfinished) => Err(format!("{name} couldn't finish the selection request")),
+            Err(Stop::Reported(error)) => Err(error),
+        };
+        self.publish(result.as_ref().cloned().unwrap_or_default(), preview);
+        self.result = Some(result);
+    }
+
     /// The reply's options, or its text as the only one.
     fn parse(&self, text: &str) -> Result<Vec<String>, String> {
-        let name = self.agent.name();
+        let name = self.name;
         match self.format {
             Format::Options(count) => super::parse(name, text, count),
             Format::Text => super::continuation(text, true)
@@ -190,49 +163,8 @@ impl Stream {
         }
     }
 
-    fn claude_event(
-        &mut self,
-        frame: &Value,
-        preview: &mut impl FnMut(Vec<String>),
-    ) -> Result<(), String> {
-        if self.settled {
-            return Ok(());
-        }
-        let event = &frame["event"];
-        if frame["type"] == "stream_event"
-            && event["type"] == "content_block_start"
-            && event["content_block"]["type"] == "thinking"
-        {
-            self.thought += 1;
-        }
-        if frame["type"] == "result" {
-            self.usage = Usage::read(
-                &frame["usage"],
-                [
-                    "input_tokens",
-                    "cache_read_input_tokens",
-                    "cache_creation_input_tokens",
-                    "output_tokens",
-                ],
-            );
-        }
-        match Reply::of(frame) {
-            Reply::Message => self.reset(preview),
-            Reply::TextBlock if !self.text.is_empty() => self.text("\n\n", preview)?,
-            Reply::Text(text) => self.text(text, preview)?,
-            Reply::Done(reply) => {
-                let result = reply.and_then(|text| self.parse(text));
-                self.publish(result.as_ref().cloned().unwrap_or_default(), preview);
-                self.result = Some(result);
-                self.settled = true;
-            }
-            Reply::TextBlock | Reply::Other => {}
-        }
-        Ok(())
-    }
-
     fn publish(&mut self, options: Vec<String>, preview: &mut impl FnMut(Vec<String>)) {
-        if self.shown != options {
+        if self.previews && self.shown != options {
             self.shown = options.clone();
             preview(options);
         }
@@ -244,90 +176,16 @@ impl Stream {
         self.text.clear();
         self.result = None;
         self.settled = false;
+        self.last_word = false;
         self.publish(Vec::new(), preview);
     }
 
-    fn event(&mut self, event: Value, preview: &mut impl FnMut(Vec<String>)) -> Result<(), String> {
-        let name = self.agent.name();
-        match event["type"].as_str() {
-            Some("message_start") if event["message"]["role"] == "assistant" => {
-                self.reset(preview);
-            }
-            Some("auto_retry_start") => self.reset(preview),
-            Some("message_update") => {
-                let delta = &event["assistantMessageEvent"];
-                match delta["type"].as_str() {
-                    Some("text_start") if !self.text.is_empty() => {
-                        self.text("\n\n", preview)?;
-                    }
-                    Some("thinking_start") => self.thought += 1,
-                    Some("text_delta") => {
-                        let text = delta["delta"]
-                            .as_str()
-                            .ok_or_else(|| format!("{name} sent an invalid text delta"))?;
-                        self.text(text, preview)?;
-                    }
-                    _ => {}
-                }
-            }
-            Some("message_end") if event["message"]["role"] == "assistant" => {
-                let message = &event["message"];
-                self.usage = Usage::read(
-                    &message["usage"],
-                    ["input", "cacheRead", "cacheWrite", "output"],
-                );
-                let result = if message["stopReason"] == "stop" {
-                    let text = message["content"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|part| part["type"] == "text")
-                        .filter_map(|part| part["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    self.parse(&text)
-                } else {
-                    Err(match message["stopReason"].as_str() {
-                        Some("length") => format!("{name}'s selection reply was truncated"),
-                        Some("aborted") => format!("{name}'s selection request was cancelled"),
-                        _ => format!("{name} couldn't finish the selection request"),
-                    })
-                };
-                self.publish(result.as_ref().cloned().unwrap_or_default(), preview);
-                self.result = Some(result);
-            }
-            Some("agent_settled") => {
-                self.settled = event["aborted"] == false;
-                if !self.settled {
-                    self.publish(Vec::new(), preview);
-                    self.result = Some(Err(format!("{name}'s selection request was cancelled")));
-                }
-            }
-            // omp prints no `agent_settled` in print mode: its run is over
-            // with an `agent_end` it won't retry after. An aborted reply
-            // already failed at its `message_end`.
-            Some("agent_end")
-                if self.agent == Agent::Omp
-                    && event["isTerminal"] != false
-                    && event["willRetry"] != true =>
-            {
-                self.settled = true;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
     pub fn finish(self) -> Result<Vec<String>, String> {
-        let name = self.agent.name();
-        if !self.line.is_empty() {
-            return Err(format!("{name}'s selection event was incomplete"));
-        }
         if let Some(Err(error)) = &self.result {
             return Err(error.clone());
         }
         if !self.settled {
-            return Err(format!("{name} didn't finish the selection request"));
+            return Err(format!("{} didn't finish the selection request", self.name));
         }
         match self.result {
             Some(result) => result,
@@ -372,200 +230,148 @@ fn completed_options(text: &str, count: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn send(stream: &mut Stream, event: Value, updates: &mut Vec<Vec<String>>) {
-        let mut bytes = serde_json::to_vec(&event).unwrap();
-        bytes.push(b'\n');
-        // Split inside Unicode, JSON strings, and event framing.
-        for byte in bytes {
+    fn send(stream: &mut Stream, events: Vec<Event>, updates: &mut Vec<Vec<String>>) {
+        for event in events {
             stream
-                .feed(&[byte], &mut |options| updates.push(options))
+                .event(event, &mut |options| updates.push(options))
                 .unwrap();
         }
     }
 
-    fn delta(text: &str) -> Value {
-        json!({"type":"message_update", "assistantMessageEvent":{"type":"text_delta","delta":text}})
+    fn text(text: &str) -> Event {
+        Event::Text(text.into())
     }
 
-    fn end(text: &str, reason: &str) -> Value {
-        json!({"type":"message_end","message":{"role":"assistant","stopReason":reason,"content":[{"type":"text","text":text}]}})
+    fn reply(text: &str) -> Event {
+        Event::Reply(Ok(text.into()))
     }
 
     #[test]
     fn complete_strings_only_with_escapes_unicode_and_deduplication() {
-        let text =
+        let json =
             r#"{"alternatives":["  "," café 🙂\n\"quote\" ","café 🙂\n\"quote\"","two","three"]}"#;
         let mut stream = Stream::default();
         let mut updates = Vec::new();
-        for char in text.chars() {
-            send(&mut stream, delta(&char.to_string()), &mut updates);
+        for char in json.chars() {
+            send(&mut stream, vec![text(&char.to_string())], &mut updates);
         }
         assert_eq!(updates.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 3]);
-        assert_eq!(updates[2], super::super::parse("pi", text, 3).unwrap());
-        assert_eq!(completed_options(text, 1).len(), 1);
-        for text in [
+        assert_eq!(updates[2], super::super::parse("pi", json, 3).unwrap());
+        assert_eq!(completed_options(json, 1).len(), 1);
+        for json in [
             r#"{"alternatives":["unfinished"#,
             r#"{"alternatives":["closed"  "#,
             r#"{"alternatives":["\u12"#,
         ] {
-            assert!(completed_options(text, 3).is_empty());
+            assert!(completed_options(json, 3).is_empty());
         }
-        send(&mut stream, end(text, "stop"), &mut updates);
-        send(
-            &mut stream,
-            json!({"type":"agent_settled","aborted":false}),
-            &mut updates,
-        );
+        send(&mut stream, vec![reply(json), Event::Settled], &mut updates);
         assert_eq!(stream.finish().unwrap(), updates[2]);
     }
 
     #[test]
-    fn retry_clears_preview_and_final_message_is_authoritative() {
+    fn reset_clears_preview_and_the_reply_is_authoritative() {
         let mut stream = Stream::default();
         let mut updates = Vec::new();
         send(
             &mut stream,
-            delta(r#"{"alternatives":["old","#),
+            vec![
+                text(r#"{"alternatives":["old","#),
+                Event::Reset,
+                reply("```json\n{\"alternatives\":[\"final\"]}\n```"),
+                Event::Settled,
+            ],
             &mut updates,
         );
-        send(
-            &mut stream,
-            json!({"type":"auto_retry_start"}),
-            &mut updates,
-        );
-        assert!(updates[1].is_empty());
-        send(
-            &mut stream,
-            end("```json\n{\"alternatives\":[\"final\"]}\n```", "stop"),
-            &mut updates,
-        );
-        send(
-            &mut stream,
-            json!({"type":"agent_settled","aborted":false}),
-            &mut updates,
+        assert_eq!(
+            updates,
+            [vec!["old".to_string()], vec![], vec!["final".into()]]
         );
         assert_eq!(stream.finish().unwrap(), ["final"]);
     }
 
     #[test]
-    fn rejects_errors_truncation_abort_and_missing_settlement() {
-        for reason in ["error", "length", "aborted", "stop"] {
+    fn rejects_stops_and_missing_settlement() {
+        for stop in [Stop::Unfinished, Stop::Truncated, Stop::Cancelled] {
             let mut stream = Stream::default();
             let mut updates = Vec::new();
             send(
                 &mut stream,
-                delta(r#"{"alternatives":["old","#),
+                vec![
+                    text(r#"{"alternatives":["old","#),
+                    Event::Reply(Err(stop)),
+                    Event::Settled,
+                ],
                 &mut updates,
             );
-            send(
-                &mut stream,
-                end(r#"{"alternatives":["new"]}"#, reason),
-                &mut updates,
-            );
+            assert!(updates.last().unwrap().is_empty());
             assert!(stream.finish().is_err());
-            if reason != "stop" {
-                assert!(updates.last().unwrap().is_empty());
-            }
         }
         let mut stream = Stream::default();
         send(
             &mut stream,
-            end(r#"{"alternatives":["new"]}"#, "stop"),
+            vec![reply(r#"{"alternatives":["new"]}"#)],
             &mut Vec::new(),
         );
-        send(
-            &mut stream,
-            json!({"type":"agent_settled","aborted":true}),
-            &mut Vec::new(),
-        );
-        assert!(stream.finish().is_err());
-    }
-
-    #[test]
-    fn thinking_and_wrapped_output_do_not_preview_and_input_is_bounded() {
-        let mut stream = Stream::default();
-        let mut updates = Vec::new();
-        send(
-            &mut stream,
-            json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"thinking"}}),
-            &mut updates,
-        );
-        send(
-            &mut stream,
-            delta("```json\n{\"alternatives\":[\"one\"]}"),
-            &mut updates,
-        );
-        assert!(updates.is_empty());
-        assert!(
-            stream
-                .feed(&vec![b'x'; MAX_BYTES + 1], &mut |_| {})
-                .is_err()
-        );
-        assert!(Stream::default().feed(b"not json\n", &mut |_| {}).is_err());
-        let mut stream = Stream {
-            text: "x".repeat(MAX_BYTES),
-            ..Stream::default()
-        };
-        let start = json!({"type":"message_update","assistantMessageEvent":{"type":"text_start"}});
-        assert!(stream.event(start, &mut |_| {}).is_err());
-        assert!(stream.event(delta("x"), &mut |_| {}).is_err());
-        let mut stream = Stream::default();
-        stream.feed(b"{", &mut |_| {}).unwrap();
-        assert!(stream.finish().is_err());
-    }
-
-    /// omp's print mode ends with `agent_end`, and pi's doesn't settle with
-    /// it.
-    #[test]
-    fn omp_replies_end_with_agent_end() {
-        let agent_end = json!({"type":"agent_end","messages":[],"isTerminal":true,"yielded":true});
-        let mut stream = Stream::new(Agent::Omp, Format::Text);
-        let mut updates = Vec::new();
-        send(
-            &mut stream,
-            json!({"type":"session","version":3}),
-            &mut updates,
-        );
-        send(&mut stream, delta("leaps."), &mut updates);
-        send(&mut stream, end("leaps.", "stop"), &mut updates);
-        send(&mut stream, agent_end.clone(), &mut updates);
-        assert_eq!(stream.finish().unwrap(), ["leaps."]);
-
-        let mut stream = Stream::new(Agent::Omp, Format::Text);
-        send(&mut stream, end("lea", "aborted"), &mut updates);
-        send(&mut stream, agent_end.clone(), &mut updates);
-        assert_eq!(
-            stream.finish().unwrap_err(),
-            "omp's selection request was cancelled"
-        );
-
-        let mut stream = Stream::new(Agent::Pi, Format::Text);
-        send(&mut stream, end("leaps.", "stop"), &mut updates);
-        send(&mut stream, agent_end, &mut updates);
         assert_eq!(
             stream.finish().unwrap_err(),
             "pi didn't finish the selection request"
         );
+        // An aborted settlement.
+        let mut stream = Stream::default();
+        send(
+            &mut stream,
+            vec![
+                reply(r#"{"alternatives":["new"]}"#),
+                Event::Reply(Err(Stop::Cancelled)),
+            ],
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            stream.finish().unwrap_err(),
+            "pi's selection request was cancelled"
+        );
     }
 
     #[test]
-    fn text_mode_previews_the_text_so_far_and_retries_retract_it() {
-        let mut stream = Stream::new(Agent::Pi, Format::Text);
+    fn wrapped_output_does_not_preview_and_text_is_bounded() {
+        let mut stream = Stream::default();
         let mut updates = Vec::new();
-        send(&mut stream, delta(" jumps"), &mut updates);
-        send(&mut stream, delta(" over"), &mut updates);
         send(
             &mut stream,
-            json!({"type":"auto_retry_start"}),
+            vec![
+                Event::Thinking,
+                text("```json\n{\"alternatives\":[\"one\"]}"),
+            ],
             &mut updates,
         );
-        send(&mut stream, delta("leaps."), &mut updates);
-        send(&mut stream, end("leaps.\n\nMore.", "stop"), &mut updates);
+        assert!(updates.is_empty());
+        assert_eq!(stream.thought(), 1);
+        let mut stream = Stream {
+            text: "x".repeat(MAX_BYTES),
+            ..Stream::default()
+        };
+        assert_eq!(
+            stream.event(text("x"), &mut |_| {}).unwrap_err(),
+            "pi's selection reply was too large"
+        );
+    }
+
+    #[test]
+    fn text_mode_previews_the_text_so_far_and_resets_retract_it() {
+        let mut stream = Stream::new("pi", Format::Text, true);
+        let mut updates = Vec::new();
         send(
             &mut stream,
-            json!({"type":"agent_settled","aborted":false}),
+            vec![
+                text(" jumps"),
+                text(" over"),
+                Event::Reset,
+                text("leaps."),
+                reply("leaps.\n\nMore."),
+                Event::Settled,
+            ],
             &mut updates,
         );
         assert_eq!(
@@ -579,147 +385,109 @@ mod tests {
         );
         assert_eq!(stream.finish().unwrap(), ["leaps."]);
 
-        let mut stream = Stream::new(Agent::Claude, Format::Text);
-        claude_send(&mut stream, claude_result("  "), &mut Vec::new());
+        let mut stream = Stream::new("Claude Code", Format::Text, true);
+        send(
+            &mut stream,
+            vec![Event::Done(Ok(Some("  ".into())))],
+            &mut Vec::new(),
+        );
         assert_eq!(
             stream.finish().unwrap_err(),
             "Claude Code's reply had no continuation"
         );
     }
 
-    fn claude_send(stream: &mut Stream, frame: Value, updates: &mut Vec<Vec<String>>) {
-        let mut bytes = serde_json::to_vec(&frame).unwrap();
-        bytes.push(b'\n');
-        stream
-            .feed(&bytes, &mut |options| updates.push(options))
-            .unwrap();
-    }
-
-    fn claude_delta(text: &str) -> Value {
-        json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text}}})
-    }
-
-    fn claude_result(text: &str) -> Value {
-        json!({"type":"result","subtype":"success","is_error":false,"result":text,"stop_reason":"end_turn"})
-    }
-
     #[test]
-    fn usage_comes_from_the_reply_s_end() {
+    fn the_last_word_settles_and_only_its_errors_outrank_the_exit() {
+        let mut stream = Stream::new("Claude Code", Format::default(), true);
         let mut updates = Vec::new();
-        let mut pi = Stream::new(Agent::Pi, Format::default());
-        assert_eq!(pi.usage(), None);
-        let mut end = end(r#"{"alternatives":["a"]}"#, "stop");
-        end["message"]["usage"] =
-            json!({"input": 4, "output": 96, "cacheRead": 193973, "cacheWrite": 391});
-        send(&mut pi, end, &mut updates);
-        let usage = Usage {
-            input: 4,
-            cache_read: 193973,
-            cache_write: 391,
-            output: 96,
-        };
-        assert_eq!(pi.usage(), Some(usage));
-
-        let mut claude = Stream::new(Agent::Claude, Format::default());
-        let mut result = claude_result(r#"{"alternatives":["a"]}"#);
-        result["usage"] = json!({"input_tokens": 4, "cache_read_input_tokens": 193973,
-            "cache_creation_input_tokens": 391, "output_tokens": 96});
-        claude_send(&mut claude, result, &mut updates);
-        assert_eq!(claude.usage(), Some(usage));
-    }
-
-    #[test]
-    fn thinking_is_counted_for_both_agents() {
-        let mut updates = Vec::new();
-        let mut pi = Stream::new(Agent::Pi, Format::default());
-        let thinking = json!({"type": "message_update",
-            "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}});
-        let delta = json!({"type": "message_update",
-            "assistantMessageEvent": {"type": "thinking_delta", "delta": "hmm"}});
-        send(&mut pi, thinking.clone(), &mut updates);
-        send(&mut pi, delta, &mut updates);
-        send(&mut pi, thinking, &mut updates);
-        assert_eq!(pi.thought(), 2);
-
-        let mut claude = Stream::new(Agent::Claude, Format::default());
-        let thinking = json!({"type": "stream_event", "event": {"type": "content_block_start",
-            "content_block": {"type": "thinking", "thinking": ""}}});
-        let delta = json!({"type": "stream_event", "event": {"type": "content_block_delta",
-            "delta": {"type": "thinking_delta", "thinking": ""}}});
-        claude_send(&mut claude, thinking, &mut updates);
-        claude_send(&mut claude, delta, &mut updates);
-        assert_eq!(claude.thought(), 1);
-        assert!(updates.is_empty());
-    }
-
-    #[test]
-    fn claude_previews_reset_per_message_and_the_result_decides() {
-        let mut stream = Stream::new(Agent::Claude, Format::default());
-        let mut updates = Vec::new();
-        let start = json!({"type":"stream_event","event":{"type":"message_start","message":{}}});
-        claude_send(&mut stream, start.clone(), &mut updates);
-        claude_send(
+        send(
             &mut stream,
-            claude_delta(r#"{"alternatives":["old","#),
-            &mut updates,
-        );
-        // A message claude asks for after a reply it couldn't use.
-        claude_send(&mut stream, start, &mut updates);
-        assert_eq!(updates, [vec!["old".to_string()], Vec::new()]);
-        claude_send(
-            &mut stream,
-            claude_delta(r#"{"alternatives":["new","#),
-            &mut updates,
-        );
-        claude_send(
-            &mut stream,
-            claude_result("```json\n{\"alternatives\":[\"new\",\"two\"]}\n```"),
-            &mut updates,
-        );
-        // Nothing after the result counts.
-        claude_send(
-            &mut stream,
-            claude_result(r#"{"alternatives":["late"]}"#),
+            vec![
+                text(r#"{"alternatives":["new","#),
+                Event::Done(Ok(Some(r#"{"alternatives":["new","two"]}"#.into()))),
+            ],
             &mut updates,
         );
         assert_eq!(updates.last().unwrap(), &["new", "two"]);
         assert_eq!(stream.reported_error(), None);
         assert_eq!(stream.finish().unwrap(), ["new", "two"]);
-    }
 
-    #[test]
-    fn claude_errors_are_reported_and_retract_previews() {
-        let mut stream = Stream::new(Agent::Claude, Format::default());
-        let mut updates = Vec::new();
-        claude_send(
+        let mut stream = Stream::new("Claude Code", Format::default(), true);
+        send(
             &mut stream,
-            claude_delta(r#"{"alternatives":["old","#),
-            &mut updates,
+            vec![Event::Done(Err(Stop::Reported("Not logged in".into())))],
+            &mut Vec::new(),
         );
-        claude_send(
-            &mut stream,
-            json!({"type":"result","subtype":"success","is_error":false,"result":"{\"alternatives\":[\"cut","stop_reason":"max_tokens"}),
-            &mut updates,
-        );
-        assert!(updates.last().unwrap().is_empty());
-        let error = stream.reported_error().unwrap();
-        assert!(error.contains("cut off"), "{error}");
-        assert_eq!(stream.finish().unwrap_err(), error);
+        assert_eq!(stream.reported_error().as_deref(), Some("Not logged in"));
 
-        // pi's errors stay with its exit status, as before.
+        let mut stream = Stream::new("Claude Code", Format::default(), true);
+        send(
+            &mut stream,
+            vec![Event::Done(Ok(Some("no options".into())))],
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            stream.reported_error().as_deref(),
+            Some("Claude Code's reply had no alternatives")
+        );
+
+        // A reply's error isn't the last word: the exit status says more.
         let mut stream = Stream::default();
         send(
             &mut stream,
-            end(r#"{"alternatives":["x"]}"#, "error"),
+            vec![Event::Reply(Err(Stop::Unfinished)), Event::Settled],
             &mut Vec::new(),
         );
         assert_eq!(stream.reported_error(), None);
+    }
 
-        assert_eq!(
-            Stream::new(Agent::Claude, Format::default())
-                .feed(b"nope\n", &mut |_| {})
-                .unwrap_err(),
-            "Claude Code printed an invalid selection event"
+    #[test]
+    fn the_last_word_without_text_parses_the_text_streamed() {
+        let mut stream = Stream::new("Antigravity", Format::default(), true);
+        send(
+            &mut stream,
+            vec![
+                Event::Reset,
+                text("Let me look."),
+                Event::Reset,
+                text(r#"{"alternatives":["a"]}"#),
+                Event::Done(Ok(None)),
+            ],
+            &mut Vec::new(),
         );
+        assert_eq!(stream.finish().unwrap(), ["a"]);
+        for (stop, error) in [
+            (
+                Stop::Truncated,
+                "Antigravity's selection reply was truncated",
+            ),
+            (
+                Stop::Cancelled,
+                "Antigravity's selection request was cancelled",
+            ),
+            (Stop::Refused, "Antigravity refused the selection request"),
+            (
+                Stop::Unfinished,
+                "Antigravity couldn't finish the selection request",
+            ),
+        ] {
+            let mut stream = Stream::new("Antigravity", Format::default(), true);
+            send(&mut stream, vec![Event::Done(Err(stop))], &mut Vec::new());
+            assert_eq!(stream.finish().unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn an_answer_in_one_piece_has_no_previews() {
+        let mut stream = Stream::new("opencode", Format::default(), false);
+        let mut updates = Vec::new();
+        send(
+            &mut stream,
+            vec![Event::Done(Ok(Some(r#"{"alternatives":["a"]}"#.into())))],
+            &mut updates,
+        );
+        assert!(updates.is_empty());
+        assert_eq!(stream.finish().unwrap(), ["a"]);
     }
 }

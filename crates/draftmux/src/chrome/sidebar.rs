@@ -14,14 +14,15 @@ use gpui::{
     anchored, deferred, div, ease_out_quint, percentage, prelude::*, px, svg,
 };
 
-use super::{Chrome, shadow, sidebar_column};
+use super::{Chrome, sidebar_column};
 use crate::assets::{
     ARCHIVE_ICON, CHEVRON_ICON, HELP_ICON, PLUS_ICON, RESET_ICON, TOAST_DONE_ICON, TOAST_ERROR_ICON,
 };
 use crate::drafts::{Row, relative_time, tilde};
-use crate::menu::{MenuItem, menu_panel};
-use crate::scrollbar::{ScrollbarState, Source, scrollbar};
-use crate::theme;
+use draftmux_ui::menu::{MenuItem, menu_panel};
+use draftmux_ui::scrollbar::{ScrollbarState, Source, scrollbar};
+use draftmux_ui::shadow;
+use draftmux_ui::theme;
 
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 /// Errors stay longer: they're longer and worth reading.
@@ -88,7 +89,7 @@ pub(super) struct LeavingRow {
 
 impl LeavingRow {
     pub(super) fn folding(&self) -> bool {
-        self.since.elapsed() < crate::fold::DURATION
+        self.since.elapsed() < draftmux_ui::fold::DURATION
     }
 }
 
@@ -296,7 +297,7 @@ impl Chrome {
                     .as_ref()
                     .is_some_and(|seen| !seen.contains(&row.draft.id));
                 let element = self.draft_row(row, archived, now, home, palette, cx);
-                crate::fold::fold(
+                draftmux_ui::fold::fold(
                     SharedString::from(format!("{prefix}-{}", row.draft.id)),
                     true,
                     entering,
@@ -311,7 +312,7 @@ impl Chrome {
                 continue;
             }
             let element = self.draft_row(&leaving.row, archived, now, home, palette, cx);
-            let folded = crate::fold::fold(
+            let folded = draftmux_ui::fold::fold(
                 SharedString::from(format!("{prefix}-{}", leaving.row.draft.id)),
                 false,
                 false,
@@ -417,7 +418,7 @@ impl Chrome {
                 .flex()
                 .flex_col()
                 .child(header)
-                .child(crate::fold::fold(
+                .child(draftmux_ui::fold::fold(
                     "archived-section",
                     section.open,
                     false,
@@ -593,7 +594,7 @@ impl Chrome {
                     // Translucent, so it darkens whatever the row shows.
                     .hover(|style| style.bg(palette.selected_row))
                     .active(|style| style.opacity(0.8))
-                    .tooltip(crate::tooltip::text(tooltip))
+                    .tooltip(draftmux_ui::tooltip::text(tooltip))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if archived {
@@ -619,6 +620,7 @@ impl Chrome {
             action: Some(action),
             detail: None,
             heading: false,
+            icon: None,
         };
         let items = [
             item("Copy Draft ID", RowAction::CopyId),
@@ -630,6 +632,7 @@ impl Chrome {
                 action: None,
                 detail: None,
                 heading: false,
+                icon: None,
             },
             if self
                 .session
@@ -1018,7 +1021,7 @@ fn new_draft_button(palette: &theme::Palette, cx: &mut Context<Chrome>) -> impl 
         .rounded(px(5.))
         .hover(|style| style.bg(palette.hover))
         .active(|style| style.opacity(0.8))
-        .tooltip(crate::tooltip::text(editor::by_platform!(
+        .tooltip(draftmux_ui::tooltip::text(editor::by_platform!(
             "New draft (⌘N)",
             "New draft (Ctrl+N)"
         )))
@@ -1045,7 +1048,7 @@ fn help_button(palette: &theme::Palette) -> gpui::Div {
             .rounded(px(6.))
             .hover(|style| style.bg(palette.hover))
             .active(|style| style.opacity(0.8))
-            .tooltip(crate::tooltip::text(editor::by_platform!(
+            .tooltip(draftmux_ui::tooltip::text(editor::by_platform!(
                 "Help (⌘/)",
                 "Help (Ctrl+/)"
             )))

@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use crate::assets::{CHECK_ICON, COPY_ICON};
-use crate::chrome::shadow;
-use crate::theme::Palette;
 use draftmux_storage::Target;
+use draftmux_ui::shadow;
+use draftmux_ui::theme::Palette;
 use gpui::{
     Animation, AnimationExt, App, ClipboardItem, ElementId, FontWeight, KeyBinding, actions, div,
     ease_out_quint, linear_color_stop, linear_gradient, prelude::*, px, svg,

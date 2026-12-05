@@ -1,79 +1,18 @@
-use std::ptr::NonNull;
-
-use block2::RcBlock;
 use gpui::App;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, msg_send};
-use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSWorkspace};
-use objc2_foundation::{
-    NSArray, NSBundle, NSNotification, NSObjectProtocol, NSOperationQueue, NSString,
-};
+use objc2_app_kit::NSApplication;
+use objc2_foundation::{NSBundle, NSString};
+
+pub use draftmux_ui::system::reduce_motion;
 
 /// The label of a button that reveals a path in the file manager.
 pub const REVEAL_LABEL: &str = "Show in Finder";
-
-pub type AppearanceObserver = Retained<ProtocolObject<dyn NSObjectProtocol>>;
-pub fn observe_appearance(cx: &mut App) -> AppearanceObserver {
-    let (tx, rx) = async_channel::bounded::<()>(1);
-    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
-        tx.try_send(()).ok();
-    });
-    // SAFETY: the notification name is an AppKit constant, the main queue
-    // runs the block on the thread that registered it, and the block only
-    // sends on a channel.
-    let observer = unsafe {
-        NSWorkspace::sharedWorkspace()
-            .notificationCenter()
-            .addObserverForName_object_queue_usingBlock(
-                Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
-                None,
-                Some(&NSOperationQueue::mainQueue()),
-                &block,
-            )
-    };
-    cx.spawn(async move |cx| {
-        while rx.recv().await.is_ok() {
-            cx.update(crate::theme::sync);
-        }
-    })
-    .detach();
-    observer
-}
-/// Whether the app's effective appearance is dark. Matches against Aqua and
-/// Dark Aqua so the Increase Contrast variants count too; gpui's
-/// `WindowAppearance` reports those as light.
-pub fn window_dark(_: &gpui::Window, cx: &App) -> bool {
-    system_dark(cx)
-}
-pub fn system_dark(_cx: &App) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    // SAFETY: the names are AppKit constants.
-    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
-    let best = NSApplication::sharedApplication(mtm)
-        .effectiveAppearance()
-        .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]));
-    best.is_some_and(|name| &*name == dark_aqua)
-}
 
 /// Whether this app is the active one. Focus moving between its own
 /// windows, such as into a popup panel, leaves it active.
 pub fn app_active(_cx: &mut App) -> bool {
     MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
-}
-
-pub fn reduce_transparency() -> bool {
-    // objc2-app-kit declares this under its NSAccessibility feature, which
-    // gpui's dependency graph doesn't enable.
-    // SAFETY: an NSWorkspace property returning BOOL, available since 10.10.
-    unsafe {
-        msg_send![
-            &*NSWorkspace::sharedWorkspace(),
-            accessibilityDisplayShouldReduceTransparency
-        ]
-    }
 }
 
 /// Whether LaunchServices started this process as its app (Finder, the
@@ -86,21 +25,6 @@ pub fn launched_as_app() -> bool {
     NSBundle::mainBundle()
         .bundleIdentifier()
         .is_some_and(|own| launched.to_str() == Some(&own.to_string()))
-}
-
-pub fn reduce_motion() -> bool {
-    // SAFETY: an NSWorkspace property returning BOOL, available since 10.12.
-    unsafe {
-        msg_send![
-            &*NSWorkspace::sharedWorkspace(),
-            accessibilityDisplayShouldReduceMotion
-        ]
-    }
-}
-
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    static NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification: &'static NSString;
 }
 
 use objc2_app_kit::{
@@ -133,10 +57,10 @@ fn write_pasteboard(pasteboard: &NSPasteboard, flavours: &Flavours) {
 pub fn window_options(options: gpui::WindowOptions) -> gpui::WindowOptions {
     options
 }
-pub fn toolbar_items(_: &crate::theme::Palette) -> Option<gpui::AnyElement> {
+pub fn toolbar_items(_: &draftmux_ui::theme::Palette) -> Option<gpui::AnyElement> {
     None
 }
-pub fn menu_color(palette: &crate::theme::Palette) -> gpui::Hsla {
+pub fn menu_color(palette: &draftmux_ui::theme::Palette) -> gpui::Hsla {
     palette.menu_tint
 }
 /// The corner radius the window server gives pop-up windows on macOS 26.

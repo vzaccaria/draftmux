@@ -81,17 +81,9 @@ impl App {
             source: Some(Source {
                 kind: SourceKind::Claude,
                 path: "/tmp/source.jsonl".into(),
+                session_id: None,
             }),
             cwd: self.root(),
-            backend: Backend::Claude(ClaudeSession {
-                session_id: uuid::Uuid::new_v4(),
-                transcript: None,
-                config_dir: Some(self.config()),
-                fork: None,
-                model: None,
-                effort: None,
-                selection_model: None,
-            }),
             note: None,
             summary: None,
             settings: DraftSettings::default(),
@@ -99,7 +91,16 @@ impl App {
             file: None,
             on_send: None,
         };
-        let draft = self.store.create(new).unwrap();
+        let backend = Backend::Claude(ClaudeSession {
+            session_id: uuid::Uuid::new_v4(),
+            transcript: None,
+            config_dir: Some(self.config()),
+            fork: None,
+            model: None,
+            effort: None,
+            selection_model: None,
+        });
+        let draft = self.store.create(new, backend).unwrap();
         let Backend::Claude(claude) = &draft.meta.backend else {
             unreachable!()
         };
@@ -129,6 +130,7 @@ impl App {
                 transcript: claude.transcript.clone(),
             })),
             hooks: vec![],
+            mcp_servers: vec![],
             permission_prompt: false,
             system_prompt: None,
         };
@@ -192,7 +194,8 @@ impl App {
                 Effect::Prompt { text, saved } => match saved {
                     Ok(_) => {
                         let id = self.session.drafts().current_id().unwrap().to_owned();
-                        block_on(self.agent(&id).prompt(text)).unwrap();
+                        block_on(self.agent(&id).prompt(draftmux_agent::Content::text(text)))
+                            .unwrap();
                         self.session.prompt_accepted(&id);
                     }
                     Err(err) => self.refused.push(err),

@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use draftmux_agent::Content;
 use draftmux_pi_rpc::{
-    Agent, AgentEvent, AssistantDelta, Disposition, Error, Event, Flavor, LaunchSpec, ThinkingLevel,
+    Agent, AgentEvent, AssistantDelta, Disposition, DraftExtension, Error, Event, Flavor,
+    LaunchSpec, ThinkingLevel,
 };
 use futures::channel::mpsc::{TryRecvError, UnboundedReceiver};
 use futures::executor::block_on;
@@ -72,13 +74,15 @@ impl Harness {
             command,
             flavor: Flavor::Pi,
             session_file: dir.path().join("session.jsonl"),
-            extension: PathBuf::from("/app/draftmux.ts"),
             cwd: dir.path().to_path_buf(),
             agent_dir: PathBuf::from("/profiles/work/agent"),
-            draft_path: dir.path().join("draft.md"),
-            instructions: None,
-            summary: None,
             context_files: true,
+            draft: Some(DraftExtension {
+                extension: PathBuf::from("/app/draftmux.ts"),
+                draft_path: dir.path().join("draft.md"),
+                instructions: None,
+                summary: None,
+            }),
         };
         let mut spec = spec;
         edit(&mut spec);
@@ -291,8 +295,9 @@ fn spawn_contract() {
 #[test]
 fn settings_reach_the_process() {
     let h = Harness::with_spec(&[&script("### eof")], IDLE, REQUEST, |spec| {
-        spec.instructions = Some("Short paragraphs.".into());
-        spec.summary = Some("The reviewer is Odile.".into());
+        let draft = spec.draft.as_mut().unwrap();
+        draft.instructions = Some("Short paragraphs.".into());
+        draft.summary = Some("The reviewer is Odile.".into());
         spec.context_files = false;
     });
     h.agent.focus().unwrap();
@@ -304,6 +309,52 @@ fn settings_reach_the_process() {
     );
     assert_eq!(record["env"]["DRAFTMUX_INSTRUCTIONS"], "Short paragraphs.");
     assert_eq!(record["env"]["DRAFTMUX_SUMMARY"], "The reviewer is Odile.");
+}
+
+#[test]
+fn without_a_draft_pi_runs_with_only_the_hosts_arguments() {
+    let h = Harness::with_spec(&[&script("### eof")], IDLE, REQUEST, |spec| {
+        spec.draft = None;
+    });
+    h.agent.focus().unwrap();
+    let record = h.record(0);
+    let session = h.dir.path().join("session.jsonl");
+    assert_eq!(
+        record["args"],
+        serde_json::json!(["--mode", "rpc", "--session", session])
+    );
+    let env = &record["env"];
+    assert_eq!(env["PI_CODING_AGENT_DIR"], "/profiles/work/agent");
+    assert!(env.get("DRAFTMUX_MODE").is_none());
+    assert!(env.get("DRAFTMUX_DRAFT_PATH").is_none());
+    assert!(env.get("PI_CACHE_RETENTION").is_none());
+}
+
+#[test]
+fn prompt_images_follow_the_text_and_come_back_after_a_crash() {
+    let mut h = Harness::new(&[&script(
+        r#">>> {"id":"2","type":"prompt","message":"Fix this:\nquick","images":[{"type":"image","data":"iVBOR","mimeType":"image/png"}]}
+{"id":"2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+### exit 1"#,
+    )]);
+    let content = vec![
+        Content::Text("Fix this:".into()),
+        Content::Image(draftmux_agent::Image {
+            media_type: "image/png".into(),
+            data: "iVBOR".into(),
+        }),
+        Content::Text("quick".into()),
+    ];
+    assert_eq!(
+        block_on(h.agent.prompt_content(content.clone())),
+        Ok(Disposition::Started)
+    );
+    assert_eq!(h.next(), AgentEvent::Pi(Event::AgentStart));
+    let AgentEvent::Crashed { failed_turn, .. } = h.next() else {
+        panic!("expected a crash");
+    };
+    assert_eq!(failed_turn, Some(content));
 }
 
 #[test]
@@ -601,7 +652,7 @@ fn crash_mid_turn_reports_the_turn_and_respawns() {
     };
     assert!(error.contains("exit status: 3"), "{error}");
     assert!(error.contains("boom: out of memory"), "{error}");
-    assert_eq!(failed_turn.as_deref(), Some("draft it"));
+    assert_eq!(failed_turn, Some(Content::text("draft it")));
 
     // Retry: the next prompt starts a new process.
     assert_eq!(

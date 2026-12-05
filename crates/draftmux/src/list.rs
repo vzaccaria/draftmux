@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
-use draftmux_storage::{Draft, Status, Store, Target};
+use draftmux_storage::{Draft, SourceKind, Status, Store, Target};
 use serde::Serialize;
 
 /// List drafts, most recently active first.
@@ -36,7 +36,14 @@ struct JsonDraft<'a> {
     target: Target,
     status: Status,
     cwd: &'a Path,
+    /// The session file the draft was handed off from.
     source: Option<&'a Path>,
+    /// The opencode session the draft was handed off from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opencode_session: Option<&'a str>,
+    /// The Antigravity conversation the draft was handed off from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agy_conversation: Option<&'a str>,
     updated_at: DateTime<Utc>,
     path: PathBuf,
 }
@@ -95,7 +102,14 @@ fn run(
                 target: draft.meta.target,
                 status: draft.meta.status,
                 cwd: &draft.meta.cwd,
-                source: draft.meta.source.as_ref().map(|s| s.path.as_path()),
+                source: draft
+                    .meta
+                    .source
+                    .as_ref()
+                    .filter(|s| s.session_id.is_none())
+                    .map(|s| s.path.as_path()),
+                opencode_session: session_id(draft, SourceKind::Opencode),
+                agy_conversation: session_id(draft, SourceKind::Agy),
                 updated_at: draft.meta.updated_at,
                 path: draft.draft_path(),
             })
@@ -127,6 +141,12 @@ fn run(
     crate::write_output(out, output.as_bytes())
 }
 
+/// The ID of the `kind` session `draft` was handed off from.
+fn session_id(draft: &Draft, kind: SourceKind) -> Option<&str> {
+    let source = draft.meta.source.as_ref().filter(|s| s.kind == kind)?;
+    source.session_id.as_deref()
+}
+
 /// `path` with symlinks resolved when it exists, so `/tmp` and
 /// `/private/tmp` compare equal.
 fn comparable(path: &Path) -> PathBuf {
@@ -136,7 +156,7 @@ fn comparable(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use draftmux_storage::{NewDraft, Source, SourceKind};
+    use draftmux_storage::{NewDraft, Source};
 
     use super::*;
 
@@ -164,22 +184,25 @@ mod tests {
 
     fn create(store: &Store, title: &str, cwd: &str, minutes: i64) -> Draft {
         let draft = store
-            .create(NewDraft {
-                target: Target::Slack,
-                title: title.to_owned(),
-                source: Some(Source {
-                    kind: SourceKind::Claude,
-                    path: "/s/a.jsonl".into(),
-                }),
-                cwd: cwd.into(),
-                backend: draftmux_storage::Backend::pi("/tmp/.pi/agent"),
-                note: None,
-                summary: None,
-                settings: Default::default(),
-                text: String::new(),
-                file: None,
-                on_send: None,
-            })
+            .create(
+                NewDraft {
+                    target: Target::Slack,
+                    title: title.to_owned(),
+                    source: Some(Source {
+                        kind: SourceKind::Claude,
+                        path: "/s/a.jsonl".into(),
+                        session_id: None,
+                    }),
+                    cwd: cwd.into(),
+                    note: None,
+                    summary: None,
+                    settings: Default::default(),
+                    text: String::new(),
+                    file: None,
+                    on_send: None,
+                },
+                draftmux_storage::Backend::pi("/tmp/.pi/agent"),
+            )
             .unwrap();
         let at = chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(minutes);
         store

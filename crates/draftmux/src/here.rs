@@ -1,16 +1,23 @@
 //! Finds the agent session `draftmux` was called from, through the
-//! environment pi, omp and Claude Code give their shell commands.
+//! environment pi, omp, Claude Code, opencode and Antigravity give their
+//! shell commands.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
-/// The calling session's file, and the backend it hints a draft should run on.
+/// The calling session.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Here {
-    pub file: PathBuf,
-    pub hint: Hint,
+pub enum Here {
+    /// A session file, and the backend it hints a draft should run on.
+    File { file: PathBuf, hint: Hint },
+    /// An opencode session, by ID, as opencode's shell sets
+    /// `OPENCODE_SESSION_ID`.
+    Opencode(String),
+    /// An Antigravity conversation, by ID, as agy's shell sets
+    /// `ANTIGRAVITY_CONVERSATION_ID`.
+    Agy(String),
 }
 
 /// Which agent and profile continue the calling session.
@@ -39,6 +46,13 @@ pub fn detect(env: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> Result<Her
             "this session is already a Draftmux draft; edit {} directly",
             Path::new(&draft).display()
         );
+    }
+    let id = |name: &str| var(name).map(|id| id.to_string_lossy().into_owned());
+    if let Some(id) = id("OPENCODE_SESSION_ID") {
+        return Ok(Here::Opencode(id));
+    }
+    if let Some(id) = id("ANTIGRAVITY_CONVERSATION_ID") {
+        return Ok(Here::Agy(id));
     }
     let file = if var("PI_SESSION_ID").is_some() {
         var("PI_SESSION_FILE").map(PathBuf::from)
@@ -73,7 +87,7 @@ pub fn detect(env: &dyn Fn(&str) -> Option<OsString>, home: &Path) -> Result<Her
     } else {
         Hint::None
     };
-    Ok(Here { file, hint })
+    Ok(Here::File { file, hint })
 }
 
 /// `<projects>/*/<id>.jsonl`, the first that exists.
@@ -92,6 +106,22 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    impl Here {
+        fn hint(&self) -> &Hint {
+            match self {
+                Here::File { hint, .. } => hint,
+                other => panic!("not a session file: {other:?}"),
+            }
+        }
+
+        fn file(&self) -> &Path {
+            match self {
+                Here::File { file, .. } => file,
+                other => panic!("not a session file: {other:?}"),
+            }
+        }
+    }
 
     fn run(home: &Path, vars: &[(&str, &Path)]) -> Result<Here> {
         let map: HashMap<String, OsString> = vars
@@ -142,7 +172,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             here,
-            Here {
+            Here::File {
                 file,
                 hint: Hint::Pi("/p/work".into())
             }
@@ -163,14 +193,14 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(here.hint, Hint::Omp(Some("work".into())));
+        assert_eq!(*here.hint(), Hint::Omp(Some("work".into())));
         let file = touch(&home.path().join(".omp/agent/sessions/a/s.jsonl"));
         let here = run(
             home.path(),
             &[("PI_SESSION_ID", Path::new("x")), ("PI_SESSION_FILE", &file)],
         )
         .unwrap();
-        assert_eq!(here.hint, Hint::Omp(None));
+        assert_eq!(*here.hint(), Hint::Omp(None));
     }
 
     #[test]
@@ -188,7 +218,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(here.hint, Hint::Omp(Some("work".into())));
+        assert_eq!(*here.hint(), Hint::Omp(Some("work".into())));
     }
 
     #[test]
@@ -198,7 +228,7 @@ mod tests {
         let here = run(home.path(), &[("CLAUDE_CODE_SESSION_ID", Path::new("abc"))]).unwrap();
         assert_eq!(
             here,
-            Here {
+            Here::File {
                 file,
                 hint: Hint::None
             }
@@ -213,7 +243,37 @@ mod tests {
             ],
         )
         .unwrap();
-        assert_eq!(here.file, file);
+        assert_eq!(here.file(), file);
+    }
+
+    #[test]
+    fn opencode_and_antigravity_name_their_sessions_by_id() {
+        let home = tempfile::tempdir().unwrap();
+        let file = touch(&home.path().join("s.jsonl"));
+        let pi = [("PI_SESSION_ID", Path::new("x")), ("PI_SESSION_FILE", &file)];
+        let with = |name, id| {
+            let mut vars = pi.to_vec();
+            vars.push((name, Path::new(id)));
+            run(home.path(), &vars).unwrap()
+        };
+        assert_eq!(
+            with("OPENCODE_SESSION_ID", "ses_a"),
+            Here::Opencode("ses_a".into())
+        );
+        assert_eq!(
+            with("ANTIGRAVITY_CONVERSATION_ID", "conv-1"),
+            Here::Agy("conv-1".into())
+        );
+        // A draft's own session still refuses.
+        let err = run(
+            home.path(),
+            &[
+                ("DRAFTMUX_DRAFT_PATH", Path::new("/d/draft.md")),
+                ("OPENCODE_SESSION_ID", Path::new("ses_a")),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already a Draftmux draft"), "{err}");
     }
 
     #[test]

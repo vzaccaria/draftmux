@@ -10,8 +10,8 @@ use gpui::{
     relative,
 };
 
-use crate::chat::{WAVE_PERIOD, wave};
 use crate::markup_view::MarkupStyle;
+use draftmux_ui::activity::{WAVE_PERIOD, wave};
 
 /// How far behind its predecessor each line brightens, so the chat's
 /// shimmer wave runs down the page.

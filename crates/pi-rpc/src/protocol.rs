@@ -23,6 +23,8 @@ use serde_json::Value;
 pub(crate) enum Command {
     Prompt {
         message: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageContent>,
     },
     Abort,
     GetState,
@@ -40,6 +42,15 @@ pub(crate) enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         custom_instructions: Option<String>,
     },
+}
+
+/// An image in a prompt, as pi's `ImageContent`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename = "image", rename_all = "camelCase")]
+pub(crate) struct ImageContent {
+    /// Base64, without a data URL prefix.
+    pub data: String,
+    pub mime_type: String,
 }
 
 impl Command {
@@ -470,8 +481,19 @@ mod tests {
             (
                 Command::Prompt {
                     message: "hi".into(),
+                    images: vec![],
                 },
                 r#"{"id":"7","message":"hi","type":"prompt"}"#,
+            ),
+            (
+                Command::Prompt {
+                    message: "this".into(),
+                    images: vec![ImageContent {
+                        data: "iVBOR".into(),
+                        mime_type: "image/png".into(),
+                    }],
+                },
+                r#"{"id":"7","images":[{"data":"iVBOR","mimeType":"image/png","type":"image"}],"message":"this","type":"prompt"}"#,
             ),
             (Command::Abort, r#"{"id":"7","type":"abort"}"#),
             (Command::GetState, r#"{"id":"7","type":"get_state"}"#),

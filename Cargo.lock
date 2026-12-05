@@ -596,6 +596,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bench_metrics"
 version = "0.1.0"
 source = "git+https://github.com/zed-industries/zed?rev=b5cd310b3b54dfc659fcc06453e6358843dfe216#b5cd310b3b54dfc659fcc06453e6358843dfe216"
@@ -1480,19 +1486,23 @@ dependencies = [
  "anyhow",
  "arboard",
  "async-channel",
- "block2 0.6.2",
  "chrono",
  "clap",
  "claude-convert",
  "comrak",
+ "draftmux-acp-rpc",
  "draftmux-agent",
+ "draftmux-chat-ui",
  "draftmux-claude-rpc",
  "draftmux-core",
+ "draftmux-markup-view",
+ "draftmux-opencode-rpc",
  "draftmux-pi-profiles",
  "draftmux-pi-rpc",
  "draftmux-process",
  "draftmux-settings",
  "draftmux-storage",
+ "draftmux-ui",
  "dunce",
  "editor",
  "embed-resource",
@@ -1519,11 +1529,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "draftmux-acp-rpc"
+version = "0.1.0"
+dependencies = [
+ "draftmux-agent",
+ "draftmux-process",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+]
+
+[[package]]
 name = "draftmux-agent"
 version = "0.1.0"
 dependencies = [
  "futures",
  "markup",
+ "tempfile",
+]
+
+[[package]]
+name = "draftmux-chat-ui"
+version = "0.1.0"
+dependencies = [
+ "draftmux-agent",
+ "draftmux-core",
+ "draftmux-markup-view",
+ "draftmux-ui",
+ "editor",
+ "futures",
+ "gpui",
 ]
 
 [[package]]
@@ -1556,10 +1594,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "draftmux-markup-view"
+version = "0.1.0"
+dependencies = [
+ "draftmux-ui",
+ "editor",
+ "gpui",
+ "markup",
+]
+
+[[package]]
+name = "draftmux-opencode-rpc"
+version = "0.1.0"
+dependencies = [
+ "draftmux-agent",
+ "draftmux-process",
+ "futures",
+ "getrandom 0.3.4",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "draftmux-pi-profiles"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "draftmux-agent",
  "draftmux-process",
  "draftmux-storage",
  "libc",
@@ -1589,6 +1651,7 @@ name = "draftmux-process"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "tempfile",
  "windows-sys",
 ]
 
@@ -1617,6 +1680,20 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "draftmux-ui"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "block2 0.6.2",
+ "editor",
+ "gpui",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "tempfile",
 ]
 
 [[package]]
@@ -2795,6 +2872,12 @@ dependencies = [
  "serde_urlencoded",
  "url",
 ]
+
+[[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "iana-time-zone"
@@ -5690,7 +5773,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys",
@@ -6115,6 +6198,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
+name = "ureq"
+version = "3.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
+dependencies = [
+ "base64 0.23.1",
+ "log",
+ "percent-encoding",
+ "ureq-proto",
+ "utf8-zero",
+]
+
+[[package]]
+name = "ureq-proto"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622dce33c252115466d83f63e9744a18f12b4406aae51a01c15ad8fcf1185eb3"
+dependencies = [
+ "base64 0.23.1",
+ "http",
+ "httparse",
+ "log",
+]
+
+[[package]]
 name = "url"
 version = "2.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6132,7 +6240,7 @@ version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e419dff010bb12512b0ae9e3d2f318dfbdf0167fde7eb05465134d4e8756076f"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "data-url",
  "flate2",
  "fontdb",
@@ -6152,6 +6260,12 @@ dependencies = [
  "unicode-vo",
  "xmlwriter",
 ]
+
+[[package]]
+name = "utf8-zero"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
 
 [[package]]
 name = "utf8_iter"

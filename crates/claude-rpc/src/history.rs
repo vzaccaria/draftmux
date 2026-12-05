@@ -3,12 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use draftmux_agent::{History, Message, Stop, ToolCall, ToolKind, ToolResult};
+use draftmux_agent::{Content, History, Image, Message, Stop, ToolCall, ToolKind, ToolResult};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::contract::is_context_block;
 use crate::transcript::{self, Line, ToolUseResult};
+use draftmux_agent::draft::is_context_block;
 
 /// What Claude Code writes as a user message when a run is interrupted,
 /// with " for tool use]" or "]" after it.
@@ -135,7 +135,9 @@ fn messages(lines: &[&Line]) -> Vec<Message> {
                     },
                 });
             }
-            let text = prompt_text(&message.content);
+            let content = prompt_content(&message.content);
+            let text = draftmux_agent::content_text(&content);
+            let images = draftmux_agent::content_images(&content).next().is_some();
             if text.starts_with(INTERRUPTED) {
                 // The reply it interrupted, unless it came before any.
                 if let Some(Message::Assistant { stop, .. }) = messages
@@ -145,10 +147,10 @@ fn messages(lines: &[&Line]) -> Vec<Message> {
                 {
                     *stop = Stop::Aborted;
                 }
-            } else if !text.trim().is_empty()
+            } else if (images || !text.trim().is_empty())
                 && !COMMAND_LINES.iter().any(|start| text.starts_with(start))
             {
-                messages.push(Message::User(text));
+                messages.push(Message::User(content));
             }
         }
     }
@@ -175,19 +177,29 @@ pub(crate) fn content_text(content: &Value) -> String {
     }
 }
 
-/// The text of a user message's `content` without the context blocks
-/// Draftmux puts ahead of a prompt.
-fn prompt_text(content: &Value) -> String {
+/// The parts of a user message's `content` the user sent: its text, except
+/// for the context blocks Draftmux added, and its images, in order.
+fn prompt_content(content: &Value) -> Vec<Content> {
     match content {
-        Value::Array(blocks) => {
-            let blocks: Vec<Value> = blocks
-                .iter()
-                .filter(|block| !block["text"].as_str().is_some_and(is_context_block))
-                .cloned()
-                .collect();
-            content_text(&Value::Array(blocks))
-        }
-        content => content_text(content),
+        Value::String(text) => vec![Content::Text(text.clone())],
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block["type"].as_str() {
+                Some("text") => block["text"]
+                    .as_str()
+                    .filter(|text| !is_context_block(text))
+                    .map(|text| Content::Text(text.to_owned())),
+                Some("image") if block["source"]["type"] == "base64" => {
+                    let source = &block["source"];
+                    Some(Content::Image(Image {
+                        media_type: source["media_type"].as_str()?.to_owned(),
+                        data: source["data"].as_str()?.to_owned(),
+                    }))
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 

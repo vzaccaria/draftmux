@@ -1,30 +1,10 @@
 use gpui::App;
 
-pub struct AppearanceObserver;
-pub fn observe_appearance(_: &mut App) -> AppearanceObserver {
-    AppearanceObserver
-}
-pub fn window_dark(window: &gpui::Window, _: &App) -> bool {
-    matches!(
-        window.appearance(),
-        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-    )
-}
-pub fn system_dark(cx: &App) -> bool {
-    matches!(
-        cx.window_appearance(),
-        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-    )
-}
-pub fn reduce_transparency() -> bool {
-    false
-}
+pub use draftmux_ui::system::reduce_motion;
+
 /// The desktop entry and the Start Menu shortcut run `draftmux app`, so a
 /// bare command is never the app's launch.
 pub fn launched_as_app() -> bool {
-    false
-}
-pub fn reduce_motion() -> bool {
     false
 }
 
@@ -85,7 +65,7 @@ pub fn window_options(mut options: gpui::WindowOptions) -> gpui::WindowOptions {
     options.app_id = Some("fi.zendit.Draftmux".into());
     options
 }
-pub fn toolbar_items(palette: &crate::theme::Palette) -> Option<gpui::AnyElement> {
+pub fn toolbar_items(palette: &draftmux_ui::theme::Palette) -> Option<gpui::AnyElement> {
     use gpui::{MouseButton, div, prelude::*, px};
     Some(
         div()
@@ -123,7 +103,7 @@ pub fn toolbar_items(palette: &crate::theme::Palette) -> Option<gpui::AnyElement
             .into_any_element(),
     )
 }
-pub fn menu_color(palette: &crate::theme::Palette) -> gpui::Hsla {
+pub fn menu_color(palette: &draftmux_ui::theme::Palette) -> gpui::Hsla {
     palette.menu
 }
 /// Keeps pop-up items at their 5px radius inside the padding.
@@ -175,7 +155,7 @@ fn backed(content: gpui::AnyElement, cx: &App) -> gpui::AnyElement {
     use gpui::{div, prelude::*};
     div()
         .size_full()
-        .bg(crate::theme::palette(cx).pane)
+        .bg(draftmux_ui::theme::palette(cx).pane)
         .child(content)
         .into_any_element()
 }

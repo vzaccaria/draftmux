@@ -6,7 +6,7 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, actions, div, prelude::*, px, size,
 };
 
-use crate::theme::{self, Palette};
+use draftmux_ui::theme::{self, Palette};
 
 actions!(help, [OpenHelp, CloseHelp]);
 

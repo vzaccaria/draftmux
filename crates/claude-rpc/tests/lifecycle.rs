@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use draftmux_agent::Message;
 use draftmux_claude_rpc::{
-    Agent, AgentEvent, Config, DraftSession, Error, LaunchSpec, Missing, PreToolUseHook, Session,
-    Tool,
+    Agent, AgentEvent, Config, DraftSession, Error, Hook, HookEvent, HookInput, LaunchSpec,
+    Missing, Session, Tool,
 };
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::executor::block_on;
@@ -118,6 +118,7 @@ impl Harness {
             setting_sources: vec![],
             session: Some(Session::New("00000000-0000-4000-8000-000000000000".into())),
             hooks: vec![],
+            mcp_servers: vec![],
             permission_prompt: true,
             system_prompt: None,
         };
@@ -219,7 +220,10 @@ fn summary(event: &AgentEvent) -> String {
         AgentEvent::Crashed {
             error,
             failed_prompt,
-        } => format!("Crashed({error}; prompt={failed_prompt:?})"),
+        } => {
+            let prompt = failed_prompt.as_deref().map(draftmux_agent::content_text);
+            format!("Crashed({error}; prompt={prompt:?})")
+        }
         AgentEvent::Transcript(path) => format!("Transcript({})", path.display()),
     }
 }
@@ -357,26 +361,24 @@ fn interleaved_control_responses_and_model_for_the_next_process() {
 #[test]
 fn control_timeout_and_late_responses() {
     let script = format!(
-        "{INIT}\n{}### sleep 600\n{}\n{}\n{}\n{}{}\n### eof",
+        "{INIT}\n{}{}{}\n{}\n{}\n{}\n### eof",
         control_in("slow", json!({"subtype": "set_model", "model": "sonnet"})),
+        control_in("next", json!({"subtype": "set_model", "model": "opus"})),
         ack("slow", Value::Null),
         ack("never-sent", Value::Null),
         json!({"type": "after"}),
-        control_in("next", json!({"subtype": "set_model", "model": "opus"})),
         ack("next", Value::Null),
     );
-    let mut config = config();
-    config.request_timeout = Duration::from_millis(300);
-    let mut h = Harness::with(&[&script], config, |_| {});
-    let started = Instant::now();
+    let mut h = Harness::new(&[&script]);
+    h.agent().focus().unwrap();
+    assert_eq!(h.take(1), ["Ready(1)"]);
     assert_eq!(
         resolve(h.agent().set_model("sonnet".into())),
-        Err(Error::Timeout(Duration::from_millis(300)))
+        Err(Error::Timeout(config().request_timeout))
     );
-    assert!(started.elapsed() < Duration::from_millis(600));
-    // The late and unknown responses are dropped; the process goes on.
-    assert_eq!(h.take(2), ["Ready(1)", "Frame(after)"]);
+    // The late and unknown responses are dropped; only the next ack resolves it.
     assert_eq!(resolve(h.agent().set_model("opus".into())), Ok(()));
+    assert_eq!(h.take(1), ["Frame(after)"]);
     h.agent().stop();
     h.assert_finished(0);
 }
@@ -497,9 +499,11 @@ fn incoming_requests_are_answered_or_refused() {
     ]
     .join("\n");
     let mut h = Harness::with(&[&script], config(), |spec| {
-        spec.hooks = vec![PreToolUseHook {
+        spec.hooks = vec![Hook {
+            event: HookEvent::PreToolUse,
             matcher: Some("Edit|Write".into()),
             timeout: Some(5),
+            on_failure: None,
         }];
     });
     h.agent().focus().unwrap();
@@ -628,11 +632,13 @@ fn oversized_record_ends_the_process() {
 #[test]
 fn interrupt_ack_is_not_settlement() {
     let script = format!(
-        "{INIT}\n{}{}\n{}{}\n### sleep 200\n{}\n{}\n### eof",
+        "{INIT}\n{}{}\n{}{}\n{}{}\n{}\n{}\n### eof",
         prompt_in("long"),
         state("running"),
         control_in("int", json!({"subtype": "interrupt"})),
         ack("int", json!({"still_queued": []})),
+        control_in("resume", json!({"subtype": "set_model", "model": "haiku"})),
+        ack("resume", Value::Null),
         result("aborted_streaming", true),
         state("idle"),
     );
@@ -640,12 +646,12 @@ fn interrupt_ack_is_not_settlement() {
     resolve(h.agent().prompt("long".into())).unwrap();
     assert_eq!(h.take(2), ["Ready(1)", "RunStarted"]);
     resolve(h.agent().interrupt()).unwrap();
-    h.quiet(Duration::from_millis(100));
     assert_eq!(
         resolve(h.agent().prompt("next".into())),
         Err(Error::Busy),
         "the run is still going after the acknowledgement"
     );
+    resolve(h.agent().set_model("haiku".into())).unwrap();
     assert_eq!(
         h.take(2),
         [
@@ -712,17 +718,14 @@ fn a_missing_idle_settles_after_the_request_timeout() {
         state("running"),
         result("completed", false),
     );
-    let mut config = config();
-    config.request_timeout = Duration::from_millis(300);
-    let mut h = Harness::with(&[&script], config, |_| {});
-    resolve(h.agent().prompt("hi".into())).unwrap();
-    assert_eq!(
-        h.take(3),
-        ["Ready(1)", "RunStarted", "Frame(result/success)"]
-    );
+    let mut h = Harness::new(&[&script]);
+    h.agent().focus().unwrap();
+    assert_eq!(h.take(1), ["Ready(1)"]);
     let started = Instant::now();
+    resolve(h.agent().prompt("hi".into())).unwrap();
+    assert_eq!(h.take(2), ["RunStarted", "Frame(result/success)"]);
     assert_eq!(h.take(1), ["Settled(aborted=false, error=None)"]);
-    assert!(started.elapsed() >= Duration::from_millis(200));
+    assert!(started.elapsed() >= config().request_timeout);
     h.agent().blur();
     h.assert_finished(0);
 }
@@ -777,21 +780,25 @@ fn interrupt_right_after_the_prompt() {
 
 #[test]
 fn a_late_idle_does_not_settle_the_next_run() {
-    let script = format!(
-        "{INIT}\n{}{}\n{}\n{}{}\n### sleep 200\n{}\n{}\n{}\n### eof",
+    let script = [
+        INIT.to_owned(),
         prompt_in("a"),
         state("running"),
         result("completed", false),
         prompt_in("b"),
         // The first run's idle, after the timeout settled it.
         state("idle"),
+        // Confirm the reader passed the late idle, then wait for the busy check.
+        json!({"type": "rate_limit_event"}).to_string(),
+        control_in("resume", json!({"subtype": "set_model", "model": "haiku"})),
+        ack("resume", Value::Null),
         state("running"),
         result("completed", false),
         state("idle"),
-    );
-    let mut config = config();
-    config.request_timeout = Duration::from_millis(300);
-    let mut h = Harness::with(&[&script], config, |_| {});
+        "### eof".to_owned(),
+    ]
+    .join("\n");
+    let mut h = Harness::new(&[&script]);
     resolve(h.agent().prompt("a".into())).unwrap();
     assert_eq!(
         h.until("Settled"),
@@ -803,9 +810,9 @@ fn a_late_idle_does_not_settle_the_next_run() {
         ]
     );
     resolve(h.agent().prompt("b".into())).unwrap();
-    assert_eq!(h.take(1), ["RunStarted"]);
-    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(h.take(2), ["RunStarted", "Frame(rate_limit_event)"]);
     assert_eq!(resolve(h.agent().prompt("c".into())), Err(Error::Busy));
+    resolve(h.agent().set_model("haiku".into())).unwrap();
     assert_eq!(
         h.take(2),
         [
@@ -1016,7 +1023,10 @@ fn a_new_draft_session_is_recorded_adopted_and_resumed_from_the_draft() {
     assert!(!native.exists() && owned.is_file(), "moved into the draft");
     let history = h.agent().history().unwrap();
     assert_eq!(history.earlier, 0);
-    assert_eq!(history.messages, [Message::User("one".into())]);
+    assert_eq!(
+        history.messages,
+        [Message::User(draftmux_agent::Content::text("one"))]
+    );
 
     h.agent().focus().unwrap();
     assert_eq!(h.take(1), ["Ready(1)"]);
@@ -1168,9 +1178,11 @@ fn hooks_claude_does_not_confirm_fail_the_prompt() {
     ]
     .join("\n");
     let mut h = Harness::with(&[&script], config(), |spec| {
-        spec.hooks = vec![PreToolUseHook {
+        spec.hooks = vec![Hook {
+            event: HookEvent::PreToolUse,
             matcher: None,
             timeout: Some(30),
+            on_failure: None,
         }];
     });
     let Err(Error::Rejected(err)) = resolve(h.agent().prompt("one".into())) else {
@@ -1179,4 +1191,311 @@ fn hooks_claude_does_not_confirm_fail_the_prompt() {
     assert!(err.contains("hooks"), "{err}");
     h.assert_finished(0);
     h.quiet(Duration::from_millis(100));
+}
+
+/// A control request claude sends.
+fn request_out(id: &str, request: Value) -> String {
+    json!({"type": "control_request", "request_id": id, "request": request}).to_string()
+}
+
+/// The control response the agent must send for `id`.
+fn success_in(id: &str, response: Value) -> String {
+    let line = json!({"type": "control_response", "response":
+        {"subtype": "success", "request_id": id, "response": response}});
+    format!(">>> {line}")
+}
+
+/// A tool host with one quick tool and one that waits for the test.
+struct Host {
+    release: std::sync::Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+}
+
+impl draftmux_claude_rpc::ToolHost for Host {
+    fn tools(
+        &self,
+    ) -> futures::future::BoxFuture<'static, Result<Vec<draftmux_claude_rpc::ToolSpec>, String>>
+    {
+        Box::pin(async {
+            Ok(vec![draftmux_claude_rpc::ToolSpec {
+                name: "frame".into(),
+                description: "The frame at t.".into(),
+                input_schema: json!({"type": "object"}),
+            }])
+        })
+    }
+
+    fn call(
+        &self,
+        call: draftmux_claude_rpc::McpCall,
+    ) -> futures::future::BoxFuture<'static, Result<draftmux_claude_rpc::ToolOutput, String>> {
+        let release = (call.name == "slow")
+            .then(|| self.release.lock().unwrap().take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(release) = release {
+                let _ = release.await;
+            }
+            Ok(draftmux_claude_rpc::ToolOutput {
+                content: vec![
+                    draftmux_agent::Content::Text(format!(
+                        "{} {:?}",
+                        call.arguments, call.tool_use_id
+                    )),
+                    draftmux_agent::Content::Image(draftmux_agent::Image {
+                        media_type: "image/png".into(),
+                        data: "iVBOR".into(),
+                    }),
+                ],
+                is_error: false,
+            })
+        })
+    }
+}
+
+#[test]
+fn sdk_mcp_requests_are_answered_by_the_tool_host() {
+    let mcp = |id: &str, message: Value| {
+        request_out(
+            id,
+            json!({"subtype": "mcp_message", "server_name": "scenecast", "message": message}),
+        )
+    };
+    let rpc = |id: &str, result: Value| {
+        success_in(
+            id,
+            json!({"mcp_response": {"jsonrpc": "2.0", "id": 0, "result": result}}),
+        )
+    };
+    // Recorded order from Claude Code 2.1.325: the server's handshake
+    // comes before the answer to `initialize`.
+    let script = [
+        control_in("init", json!({"subtype": "initialize"})),
+        mcp(
+            "m0",
+            json!({"method": "initialize", "params": {"protocolVersion": "2025-11-25"},
+            "jsonrpc": "2.0", "id": 0}),
+        ),
+        rpc(
+            "m0",
+            json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+            "serverInfo": {"name": "scenecast", "version": "1.0.0"}}),
+        ),
+        ack("init", json!({"models": []})),
+        mcp(
+            "m1",
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        ),
+        success_in(
+            "m1",
+            json!({"mcp_response": {"jsonrpc": "2.0", "result": {}}}),
+        ),
+        mcp(
+            "m2",
+            json!({"method": "tools/list", "jsonrpc": "2.0", "id": 0}),
+        ),
+        rpc(
+            "m2",
+            json!({"tools": [{"name": "frame", "description": "The frame at t.",
+            "inputSchema": {"type": "object"}}]}),
+        ),
+        mcp(
+            "m3",
+            json!({"method": "tools/call", "params": {"name": "frame",
+            "arguments": {"t": 0}, "_meta": {"claudecode/toolUseId": "toolu_1"}},
+            "jsonrpc": "2.0", "id": 0}),
+        ),
+        rpc(
+            "m3",
+            json!({"content": [
+            {"type": "text", "text": "{\"t\":0} Some(\"toolu_1\")"},
+            {"type": "image", "data": "iVBOR", "mimeType": "image/png"}],
+            "isError": false}),
+        ),
+        // Withdrawn while the host works on it: no answer is sent, and no
+        // event reports it.
+        mcp(
+            "m4",
+            json!({"method": "tools/call", "params": {"name": "slow"},
+            "jsonrpc": "2.0", "id": 0}),
+        ),
+        json!({"type": "control_cancel_request", "request_id": "m4"}).to_string(),
+        "### no-input 400".into(),
+        "### eof".into(),
+    ]
+    .join("\n");
+    let (release, released) = futures::channel::oneshot::channel();
+    let host = std::sync::Arc::new(Host {
+        release: std::sync::Mutex::new(Some(released)),
+    });
+    let mut h = Harness::with(&[&script], config(), |spec| {
+        spec.mcp_servers = vec![draftmux_claude_rpc::SdkMcpServer {
+            name: "scenecast".into(),
+            host,
+        }];
+    });
+    h.agent().focus().unwrap();
+    assert_eq!(h.take(1), ["Ready(0)"]);
+    // The host finishes the withdrawn call during the script's quiet
+    // period.
+    std::thread::sleep(Duration::from_millis(200));
+    release.send(()).unwrap();
+    h.quiet(Duration::from_millis(300));
+    h.agent().blur();
+    h.assert_finished(0);
+}
+
+#[test]
+fn hooks_of_each_event_get_their_input_and_answers() {
+    let hook = |id: &str, callback: &str, input: Value| {
+        request_out(
+            id,
+            json!({"subtype": "hook_callback", "callback_id": callback,
+                "tool_use_id": "toolu_1", "input": input}),
+        )
+    };
+    let stop = |active: bool| {
+        json!({"hook_event_name": "Stop", "stop_hook_active": active,
+            "last_assistant_message": "Hello", "background_tasks": []})
+    };
+    let script = [
+        control_in(
+            "init",
+            json!({"subtype": "initialize", "hooks": {
+                "PostToolUse": [{"hookCallbackIds": ["draftmux_hook_0"], "matcher": "Bash",
+                    "timeout": 5, "onFailure": "continue"}],
+                "Stop": [{"hookCallbackIds": ["draftmux_hook_1"], "timeout": 5}],
+            }}),
+        ),
+        ack("init", json!({"models": [], "hooks_applied": true})),
+        hook(
+            "h1",
+            "draftmux_hook_0",
+            json!({"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                "tool_input": {"command": "echo hi"},
+                "tool_response": {"stdout": "hi", "stderr": ""}, "tool_use_id": "toolu_1"}),
+        ),
+        success_in(
+            "h1",
+            json!({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                "additionalContext": "Scene error at t=1.2"}}),
+        ),
+        hook("h2", "draftmux_hook_1", stop(false)),
+        success_in(
+            "h2",
+            json!({"decision": "block", "reason": "Fix the scene error first."}),
+        ),
+        // Dropped unanswered: a Stop hook then makes no decision.
+        hook("h3", "draftmux_hook_1", stop(true)),
+        success_in("h3", json!({})),
+        "### eof".into(),
+    ]
+    .join("\n");
+    let mut h = Harness::with(&[&script], config(), |spec| {
+        spec.hooks = vec![
+            Hook {
+                event: HookEvent::PostToolUse,
+                matcher: Some("Bash".into()),
+                timeout: Some(5),
+                on_failure: Some(draftmux_claude_rpc::OnFailure::Continue),
+            },
+            Hook {
+                event: HookEvent::Stop,
+                matcher: None,
+                timeout: Some(5),
+                on_failure: None,
+            },
+        ];
+    });
+    h.agent().focus().unwrap();
+    assert_eq!(h.take(1), ["Ready(0)"]);
+    let AgentEvent::Hook(request) = h.next() else {
+        panic!("expected a hook call");
+    };
+    assert_eq!(
+        request.event,
+        HookInput::PostToolUse {
+            tool_name: "Bash".into(),
+            tool_input: json!({"command": "echo hi"}),
+            tool_response: json!({"stdout": "hi", "stderr": ""}),
+        }
+    );
+    assert!(request.add_context("Scene error at t=1.2"));
+    let AgentEvent::Hook(request) = h.next() else {
+        panic!("expected a hook call");
+    };
+    assert_eq!(
+        (request.hook, &request.event),
+        (
+            1,
+            &HookInput::Stop {
+                stop_hook_active: false,
+                last_assistant_message: Some("Hello".into()),
+            }
+        )
+    );
+    assert!(request.block("Fix the scene error first."));
+    let AgentEvent::Hook(request) = h.next() else {
+        panic!("expected a hook call");
+    };
+    assert!(matches!(
+        request.event,
+        HookInput::Stop {
+            stop_hook_active: true,
+            ..
+        }
+    ));
+    drop(request);
+    h.agent().blur();
+    h.assert_finished(0);
+}
+
+#[test]
+fn blocking_hooks_need_claude_to_honor_on_failure() {
+    let script = [
+        control_in(
+            "init",
+            json!({"subtype": "initialize", "hooks": {"Stop": [
+                {"hookCallbackIds": ["draftmux_hook_0"], "onFailure": "block"}
+            ]}}),
+        ),
+        ack("init", json!({"models": [], "hooks_applied": true})),
+        "### eof".into(),
+    ]
+    .join("\n");
+    let mut h = Harness::with(&[&script], config(), |spec| {
+        spec.hooks = vec![Hook {
+            event: HookEvent::Stop,
+            matcher: None,
+            timeout: None,
+            on_failure: Some(draftmux_claude_rpc::OnFailure::Block),
+        }];
+    });
+    let Err(Error::Rejected(err)) = resolve(h.agent().prompt("one".into())) else {
+        panic!("expected the prompt to be rejected");
+    };
+    assert!(err.contains("onFailure"), "{err}");
+    h.assert_finished(0);
+    h.quiet(Duration::from_millis(100));
+}
+
+#[test]
+fn image_prompts_are_sent_as_content_blocks_and_offered_again_after_a_crash() {
+    let image = draftmux_agent::Content::Image(draftmux_agent::Image {
+        media_type: "image/png".into(),
+        data: "iVBOR".into(),
+    });
+    let content = vec![draftmux_agent::Content::Text("Fix this:".into()), image];
+    let line = json!({"type": "user", "session_id": "", "parent_tool_use_id": null,
+        "message": {"role": "user", "content": [
+            {"type": "text", "text": "Fix this:"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                "data": "iVBOR"}}]}});
+    let script = format!("{INIT}\n>>> {line}\n{}\n### exit 1", state("running"));
+    let mut h = Harness::new(&[&script]);
+    resolve(h.agent().prompt_content(content.clone())).unwrap();
+    assert_eq!(h.take(2), ["Ready(1)", "RunStarted"]);
+    let AgentEvent::Crashed { failed_prompt, .. } = h.next() else {
+        panic!("expected a crash");
+    };
+    assert_eq!(failed_prompt, Some(content));
 }

@@ -8,9 +8,9 @@ use gpui::{
 };
 
 use crate::assets::{RESET_ICON, UPDOWN_ICON};
-use crate::chrome::shadow;
-pub use crate::menu::{MenuItem, menu_panel};
-use crate::theme::{self, MONO, Palette, hex};
+pub use draftmux_ui::menu::{MenuItem, menu_panel};
+use draftmux_ui::shadow;
+use draftmux_ui::theme::{self, MONO, Palette, hex};
 
 /// The app palette plus the colours only the Settings window uses, for the
 /// current appearance.
@@ -352,7 +352,7 @@ pub fn reset_button(
         .text_color(c.muted)
         .hover(move |button| button.bg(hover).text_color(text))
         .active(|style| style.opacity(0.8))
-        .tooltip(crate::tooltip::text("Reset"))
+        .tooltip(draftmux_ui::tooltip::text("Reset"))
         .child(svg().path(RESET_ICON).size(px(12.)).text_color(c.muted))
         .on_click(on_click)
 }

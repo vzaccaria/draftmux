@@ -17,6 +17,24 @@
   quit when no other draft is open; Cancel (`⌘.`) runs nothing and hides
   Draftmux. `show --json` reports `sent_at` or `kept_at`.
 - Changed: picking from several continuations moves to `⌥⌘↩`.
+- Changed: the chat header's agent menu is now upstream's Switch agent menu,
+  which offers omp next to the other installed agents.
+- New: `draftmux open`, `show` and `save` also find opencode and Antigravity
+  sessions they are called from.
+
+### From upstream v0.9.0 (2026-12-05)
+
+- New: Draft with Google Antigravity's `agy` 1.5.0 or later. Use `/draftmux` in
+  `agy`, or choose Antigravity in Settings for a pi or Claude Code draft.
+  Hand-offs to or from Antigravity start from a summary.
+- New: Draft with opencode 2 or later. Use `@draftmux` to continue in an
+  archived fork that leaves your original session untouched. Settings › Agent
+  lets you choose separate OpenCode models for drafting and selection actions.
+- New: Switch agents on a blank draft or a file opened for editing. Click the
+  agent name above the chat to start a new conversation with another installed
+  agent. Your draft text stays as it is.
+- Fix: When you attach selections to a chat message, the hint names the agent
+  that will edit them instead of always saying pi.
 
 ## vz-v1.0.0-rc.1 (2026-12-02)
 

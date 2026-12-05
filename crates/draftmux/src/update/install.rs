@@ -147,7 +147,7 @@ fn swap_by_renames(new: &Path, installed: &Path) -> Result<()> {
 }
 
 fn run(name: &str, command: Command) -> Result<String> {
-    crate::process::run(name, command, None, TOOL_TIMEOUT, None).map_err(|err| anyhow!(err))
+    draftmux_process::run(name, command, None, TOOL_TIMEOUT, None).map_err(|err| anyhow!(err))
 }
 
 #[cfg(test)]

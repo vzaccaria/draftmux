@@ -1,0 +1,119 @@
+header "Pi" "pi" icons/pi.svg 12
+picker "work" heading "Thinking" error "Couldn’t change the thinking level"
+None: label ("π …", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, None)): label ("π no model", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, Some("high"))): label ("π no model", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((Some("m-1"), None, None)): label ("π m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking hidden
+Some((Some("m-1"), None, Some("high"))): label ("π m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking "high" levels None: changeable true tooltip "Thinking level high. Click to change it for this draft."
+  thinking "high" levels Some([]): changeable false tooltip "The model doesn’t think."
+  thinking "high" levels Some(["off"]): changeable false tooltip "The model doesn’t think."
+  thinking "high" levels Some(["off", "low"]): changeable true tooltip "Thinking level high. Click to change it for this draft."
+Some((Some("m-1"), None, Some("off"))): label ("π m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking "off" levels None: changeable true tooltip "Thinking level off. Click to change it for this draft."
+  thinking "off" levels Some([]): changeable false tooltip "The model doesn’t think."
+  thinking "off" levels Some(["off"]): changeable false tooltip "The model doesn’t think."
+  thinking "off" levels Some(["off", "low"]): changeable true tooltip "Thinking level off. Click to change it for this draft."
+
+header "omp" "omp" icons/omp.svg 14
+picker "work" heading "Thinking" error "Couldn’t change the thinking level"
+None: label ("omp …", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, None)): label ("omp no model", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, Some("high"))): label ("omp no model", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((Some("m-1"), None, None)): label ("omp m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking hidden
+Some((Some("m-1"), None, Some("high"))): label ("omp m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking "high" levels None: changeable true tooltip "Thinking level high. Click to change it for this draft."
+  thinking "high" levels Some([]): changeable false tooltip "The model doesn’t think."
+  thinking "high" levels Some(["off"]): changeable false tooltip "The model doesn’t think."
+  thinking "high" levels Some(["off", "low"]): changeable true tooltip "Thinking level high. Click to change it for this draft."
+Some((Some("m-1"), None, Some("off"))): label ("omp m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking "off" levels None: changeable true tooltip "Thinking level off. Click to change it for this draft."
+  thinking "off" levels Some([]): changeable false tooltip "The model doesn’t think."
+  thinking "off" levels Some(["off"]): changeable false tooltip "The model doesn’t think."
+  thinking "off" levels Some(["off", "low"]): changeable true tooltip "Thinking level off. Click to change it for this draft."
+
+header "Claude Code" "Claude" icons/claude-code.svg 14
+picker "Claude Code" heading "Effort" error "Couldn’t change the effort"
+None: label ("Claude …", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, None)): label ("Claude default model", None) tooltip "Continues on the session's own model. Click to switch the model."
+  thinking "auto" levels None: changeable true tooltip "Claude Code picks the effort for the model. Click to change it for this draft."
+  thinking "auto" levels Some([]): changeable false tooltip "The model has no effort setting."
+  thinking "auto" levels Some(["off"]): changeable true tooltip "Claude Code picks the effort for the model. Click to change it for this draft."
+  thinking "auto" levels Some(["off", "low"]): changeable true tooltip "Claude Code picks the effort for the model. Click to change it for this draft."
+Some((None, Some("run-1"), Some("high"))): label ("Claude run-1", None) tooltip "Continues on the session's own model; its last run used run-1. Click to switch the model."
+  thinking "high" levels None: changeable true tooltip "Effort high. Click to change it for this draft."
+  thinking "high" levels Some([]): changeable false tooltip "The model has no effort setting."
+  thinking "high" levels Some(["off"]): changeable true tooltip "Effort high. Click to change it for this draft."
+  thinking "high" levels Some(["off", "low"]): changeable true tooltip "Effort high. Click to change it for this draft."
+Some((Some("m-1"), None, None)): label ("Claude m-1", None) tooltip "Set to m-1. Click to switch the model."
+  thinking "auto" levels None: changeable true tooltip "Claude Code picks the effort for the model. Click to change it for this draft."
+  thinking "auto" levels Some([]): changeable false tooltip "The model has no effort setting."
+  thinking "auto" levels Some(["off"]): changeable true tooltip "Claude Code picks the effort for the model. Click to change it for this draft."
+  thinking "auto" levels Some(["off", "low"]): changeable true tooltip "Claude Code picks the effort for the model. Click to change it for this draft."
+Some((Some("m-1"), Some("m-1"), Some("high"))): label ("Claude m-1", None) tooltip "Set to m-1; its last run used m-1. Click to switch the model."
+  thinking "high" levels None: changeable true tooltip "Effort high. Click to change it for this draft."
+  thinking "high" levels Some([]): changeable false tooltip "The model has no effort setting."
+  thinking "high" levels Some(["off"]): changeable true tooltip "Effort high. Click to change it for this draft."
+  thinking "high" levels Some(["off", "low"]): changeable true tooltip "Effort high. Click to change it for this draft."
+Some((Some("m-1"), Some("run-1"), Some("off"))): label ("Claude m-1", Some("run-1")) tooltip "Set to m-1; its last run used run-1. Click to switch the model."
+  thinking "off" levels None: changeable true tooltip "Effort off. Click to change it for this draft."
+  thinking "off" levels Some([]): changeable false tooltip "The model has no effort setting."
+  thinking "off" levels Some(["off"]): changeable true tooltip "Effort off. Click to change it for this draft."
+  thinking "off" levels Some(["off", "low"]): changeable true tooltip "Effort off. Click to change it for this draft."
+
+header "Antigravity" "Antigravity" icons/antigravity.svg 13
+picker "Antigravity" heading "Thinking" error "Couldn’t change the thinking level"
+None: label ("agy …", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, None)): label ("agy default model", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, Some("high"))): label ("agy default model", None) tooltip "Click to switch the model"
+  thinking "high" levels None: changeable true tooltip "Thinking level high. Click to change it for this draft."
+  thinking "high" levels Some([]): changeable false tooltip "The model has no thinking setting."
+  thinking "high" levels Some(["off"]): changeable true tooltip "Thinking level high. Click to change it for this draft."
+  thinking "high" levels Some(["off", "low"]): changeable true tooltip "Thinking level high. Click to change it for this draft."
+Some((Some("m-1"), None, None)): label ("agy m-1", None) tooltip "Set to m-1. Click to switch the model."
+  thinking hidden
+Some((Some("m-1"), None, Some("high"))): label ("agy m-1", None) tooltip "Set to m-1. Click to switch the model."
+  thinking "high" levels None: changeable true tooltip "Thinking level high. Click to change it for this draft."
+  thinking "high" levels Some([]): changeable false tooltip "The model has no thinking setting."
+  thinking "high" levels Some(["off"]): changeable true tooltip "Thinking level high. Click to change it for this draft."
+  thinking "high" levels Some(["off", "low"]): changeable true tooltip "Thinking level high. Click to change it for this draft."
+Some((Some("m-1"), None, Some("off"))): label ("agy m-1", None) tooltip "Set to m-1. Click to switch the model."
+  thinking "off" levels None: changeable true tooltip "Thinking level off. Click to change it for this draft."
+  thinking "off" levels Some([]): changeable false tooltip "The model has no thinking setting."
+  thinking "off" levels Some(["off"]): changeable true tooltip "Thinking level off. Click to change it for this draft."
+  thinking "off" levels Some(["off", "low"]): changeable true tooltip "Thinking level off. Click to change it for this draft."
+
+header "OpenCode" "opencode" icons/opencode.svg 12
+picker "OpenCode" heading "Variant" error "Couldn’t change the variant"
+None: label ("OpenCode …", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, None)): label ("OpenCode default model", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((None, None, Some("high"))): label ("OpenCode default model", None) tooltip "Click to switch the model"
+  thinking hidden
+Some((Some("m-1"), None, None)): label ("m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking "auto" levels None: changeable true tooltip "The model's default variant. Click to change it for this draft."
+  thinking "auto" levels Some([]): changeable false tooltip "The model has no variants."
+  thinking "auto" levels Some(["off"]): changeable true tooltip "The model's default variant. Click to change it for this draft."
+  thinking "auto" levels Some(["off", "low"]): changeable true tooltip "The model's default variant. Click to change it for this draft."
+Some((Some("m-1"), None, Some("high"))): label ("m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking "high" levels None: changeable true tooltip "Variant high. Click to change it for this draft."
+  thinking "high" levels Some([]): changeable false tooltip "The model has no variants."
+  thinking "high" levels Some(["off"]): changeable true tooltip "Variant high. Click to change it for this draft."
+  thinking "high" levels Some(["off", "low"]): changeable true tooltip "Variant high. Click to change it for this draft."
+Some((Some("m-1"), None, Some("off"))): label ("m-1", None) tooltip "prov/m-1. Click to switch the model."
+  thinking "off" levels None: changeable true tooltip "Variant off. Click to change it for this draft."
+  thinking "off" levels Some([]): changeable false tooltip "The model has no variants."
+  thinking "off" levels Some(["off"]): changeable true tooltip "Variant off. Click to change it for this draft."
+  thinking "off" levels Some(["off", "low"]): changeable true tooltip "Variant off. Click to change it for this draft."

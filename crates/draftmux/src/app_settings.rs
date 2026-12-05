@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use draftmux_settings::Settings;
 use gpui::{App, AppContext as _, Context, Entity, Global, SharedString, Task};
 
-use crate::file_watch::{WatchedFile, every_poll};
+use draftmux_ui::file_watch::{WatchedFile, every_poll};
 
 pub struct AppSettings {
     pub settings: Settings,

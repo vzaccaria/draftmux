@@ -7,9 +7,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use draftmux_settings::{DraftBackend, Settings};
-use draftmux_storage::{Backend, Draft, NewDraft, Store, Target};
+use draftmux_storage::{Draft, NewDraft, Store, Target};
 
-use crate::edit::{self, AgentKind};
+use crate::session::{self, AgentKind};
 
 pub const TITLE: &str = "Welcome to Draftmux";
 
@@ -46,24 +46,22 @@ pub fn create(store: &Store, settings: &Settings, home: &Path) -> Result<Draft> 
     let resolved = settings.resolve(home, home);
     let kind = match resolved.backend.value {
         DraftBackend::Omp => AgentKind::Omp,
-        DraftBackend::Pi | DraftBackend::SameAsSource => AgentKind::Pi,
+        DraftBackend::Pi | DraftBackend::SameAsSource | DraftBackend::Agy => AgentKind::Pi,
     };
     let new = NewDraft {
         target: Target::Github,
         title: TITLE.to_owned(),
         source: None,
         cwd: home.to_owned(),
-        // Replaced by the session's.
-        backend: Backend::pi(home),
         note: None,
         summary: None,
-        settings: edit::session_settings(kind, &resolved),
+        settings: session::draft_settings(&resolved, kind),
         text: TEXT.to_owned(),
         file: None,
         on_send: None,
     };
-    let draft = store.create_with_session(new, |draft| {
-        edit::empty_session(kind, home, &draft.session_dir(), &resolved, home, None)
+    let draft = store.create_with_session(new, |dir| {
+        session::empty(kind, home, &dir.session_dir(), &resolved, home, None, None)
     })?;
     // The draft itself keeps the store from counting as unused.
     if let Err(err) = store.mark_sample_created() {

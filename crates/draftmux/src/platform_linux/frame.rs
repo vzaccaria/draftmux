@@ -13,7 +13,7 @@ pub fn frame(
     close: Box<dyn gpui::Action>,
     title: &'static str,
 ) -> AnyElement {
-    let palette = *crate::theme::palette(cx);
+    let palette = *draftmux_ui::theme::palette(cx);
     let content = super::backed(content, cx);
     let Decorations::Client { mut tiling } = window.window_decorations() else {
         return content;

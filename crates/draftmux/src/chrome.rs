@@ -28,35 +28,36 @@ use draftmux_core::history::Recorded;
 use draftmux_core::outside::{Choice, Question};
 use draftmux_core::session::{Effect, Outcome, Session};
 use draftmux_storage::{FileSave, Store, Target};
+use draftmux_ui::shadow;
 use editor::{Editor, EditorEvent, Redo, Undo};
 use gpui::{
-    Anchor, Animation, AnimationExt, AnyElement, App, BoxShadow, Context, CursorStyle, Div,
-    DragMoveEvent, Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding,
-    MouseButton, Pixels, Point, PromptLevel, ScrollHandle, SharedString, Stateful, StyleRefinement,
-    Subscription, Task, Transformation, Window, WindowControlArea, actions, anchored, deferred,
-    div, ease_out_quint, percentage, point, prelude::*, px, svg,
+    Anchor, Animation, AnimationExt, AnyElement, App, Context, CursorStyle, Div, DragMoveEvent,
+    Empty, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, MouseButton, Pixels,
+    Point, PromptLevel, ScrollHandle, SharedString, Stateful, StyleRefinement, Subscription, Task,
+    Transformation, Window, WindowControlArea, actions, anchored, deferred, div, ease_out_quint,
+    percentage, point, prelude::*, px, svg,
 };
 use markup::Document;
 
 use crate::app_settings::AppSettings;
 use crate::assets::{CHEVRON_ICON, EDITOR_PANE_ICON, PREVIEW_ICON};
-use crate::chat::{Chat, ChatEvent};
+use crate::chat::{ChatEvent, DraftChat};
 use crate::copy::{self, Copy};
 use crate::drafts::{self, tilde};
 use crate::edit;
-use crate::file_watch;
 use crate::format::{Format, Formatter, Wrap};
 use crate::markup_view;
-use crate::menu::{MenuItem, menu_panel};
-use crate::scrollbar::{ScrollbarState, Source, scrollbar};
-use crate::selectable::{
-    Pos, Scroller, SelectionChanged, SelectionStarted, TextSelection, TextsChanged,
-};
 use crate::selection_popover::{SelectionPopover, SelectionPopoverEvent};
 use crate::source_map::SourceMap;
-use crate::theme::{self, Palette};
 use crate::send::{self, CancelDraft, KeepDraft, SendDraft};
 use crate::update::{self, Updater};
+use draftmux_ui::file_watch;
+use draftmux_ui::menu::{MenuItem, menu_panel};
+use draftmux_ui::scrollbar::{ScrollbarState, Source, scrollbar};
+use draftmux_ui::selectable::{
+    Pos, Scroller, SelectionChanged, SelectionStarted, TextSelection, TextsChanged,
+};
+use draftmux_ui::theme::{self, Palette};
 
 actions!(
     chrome,
@@ -140,7 +141,7 @@ pub struct Chrome {
     /// Shows the selected draft; reused across drafts.
     editor: Entity<Editor>,
     formatter: Entity<Formatter>,
-    chat: Entity<Chat>,
+    chat: Entity<DraftChat>,
     selection: Entity<SelectionPopover>,
     /// The selected draft's text parsed for its target.
     preview: Entity<Preview>,
@@ -210,6 +211,8 @@ pub struct Chrome {
     autosave: Task<()>,
     /// Creates a blank draft once its agent is chosen.
     new_draft: Task<()>,
+    /// Moves a draft to the new session it starts on another agent.
+    switch_agent: Task<()>,
     _clock: Task<()>,
     _watch_draft: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -490,7 +493,7 @@ impl Chrome {
         }
         let editor = theme::editor(Palette::editor_style, cx);
         let formatter = cx.new(|cx| Formatter::new(editor.clone(), cx));
-        let chat = cx.new(|cx| Chat::new(editor.clone(), cx));
+        let chat = cx.new(|cx| DraftChat::new(editor.clone(), cx));
         let preview_scroll = ScrollHandle::new();
         let preview_selection = cx.new(|cx| {
             let mut selection = TextSelection::new(cx);
@@ -499,11 +502,13 @@ impl Chrome {
             selection.set_sticky(true);
             selection
         });
+        let opencode = chat.read(cx).opencode_servers();
         let selection = cx.new(|cx| {
             SelectionPopover::new(
                 editor.clone(),
                 preview_selection.clone(),
                 store.clone(),
+                opencode,
                 window,
                 cx,
             )
@@ -706,6 +711,7 @@ impl Chrome {
             scrollbars: Default::default(),
             autosave: Task::ready(()),
             new_draft: Task::ready(()),
+            switch_agent: Task::ready(()),
             _clock: clock,
             _watch_draft: watch_draft,
             _subscriptions: subscriptions,
@@ -784,21 +790,29 @@ impl Chrome {
         let ready = shell_env::ShellEnv::ready(cx);
         self.new_draft = cx.spawn_in(window, async move |this, cx| {
             let env = ready.await;
-            // Runs claude, so off the UI thread.
-            let claude = cx
+            // Runs claude and agy, so off the UI thread.
+            let (claude, agy) = cx
                 .background_executor()
-                .spawn(async move { crate::chat::claude_program(&env).map(drop) })
+                .spawn(async move {
+                    (
+                        crate::chat::claude_program(&env).map(drop),
+                        crate::chat::agy_program(&env).map(drop),
+                    )
+                })
                 .await;
-            this.update_in(cx, |this, window, cx| this.create_blank(claude, window, cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                this.create_blank(claude, agy, window, cx)
+            })
+            .ok();
         });
     }
 
-    /// Creates a blank draft, on Claude Code only if `claude` succeeded, and
-    /// selects it.
+    /// Creates a blank draft, on Claude Code or Antigravity only if `claude`
+    /// or `agy` succeeded, and selects it.
     fn create_blank(
         &mut self,
         claude: Result<(), String>,
+        agy: Result<(), String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -811,6 +825,7 @@ impl Chrome {
         let env = edit::Env {
             home: &home,
             claude: &|| claude.clone(),
+            agy: &|| agy.clone(),
             claude_config_dir: claude_config_dir.as_deref(),
         };
         let id = match drafts::create_blank(self.session.drafts_mut(), &settings, &env) {
@@ -842,7 +857,7 @@ impl Chrome {
         if !self.session.discardable(id) {
             return;
         }
-        self.chat.update(cx, |chat, _| chat.forget(id));
+        self.chat.update(cx, |chat, cx| chat.forget(id, cx));
         if let Err(err) = self.session.discard(id) {
             eprintln!("draftmux: deleting the empty draft {id}: {err:#}");
         }
@@ -859,7 +874,7 @@ impl Chrome {
         }
         self.chat.update(cx, |chat, cx| {
             chat.set_draft(None, cx);
-            chat.forget(&id);
+            chat.forget(&id, cx);
         });
         if let Err(err) = self.session.discard(&id) {
             eprintln!("draftmux: deleting the empty draft {id}: {err:#}");
@@ -1167,9 +1182,11 @@ impl Chrome {
     }
 
     /// Moves draft `id`, which continues no session, to a new, empty
-    /// session on agent `kind`, with the settings for its directory, and
-    /// restarts its chat there.
-    fn switch_agent(&mut self, id: &str, kind: edit::AgentKind, cx: &mut Context<Self>) {
+    /// session on the agent `to`, with the settings for its directory, and
+    /// restarts its chat there. The session is made off the UI thread, as
+    /// opencode's server creates it; the draft moves only if it is still
+    /// selected and on the agent it was on.
+    fn switch_agent(&mut self, id: &str, to: crate::session::AgentKind, cx: &mut Context<Self>) {
         let Some(draft) = self
             .session
             .drafts()
@@ -1179,41 +1196,58 @@ impl Chrome {
         else {
             return;
         };
+        if crate::session::AgentKind::of(&draft.meta.backend) == to {
+            return;
+        }
         let Some(home) = std::env::home_dir() else {
             self.show_error("Couldn't switch agents: no home directory", cx);
             return;
         };
-        let resolved = crate::app_settings::AppSettings::global(cx)
-            .read(cx)
-            .settings
-            .resolve(&draft.meta.cwd, &home);
-        let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from);
-        let switched = edit::empty_session(
-            kind,
-            &draft.meta.cwd,
-            &draft.session_dir(),
-            &resolved,
-            &home,
-            claude_config_dir.as_deref(),
-        )
-        .and_then(|backend| {
-            self.session.drafts_mut().set_backend(
-                id,
-                backend,
-                edit::session_settings(kind, &resolved),
-            )
+        let switch = crate::switch::Switch {
+            to,
+            resolved: AppSettings::global(cx)
+                .read(cx)
+                .settings
+                .resolve(&draft.meta.cwd, &home),
+            cwd: draft.meta.cwd.clone(),
+            session_dir: draft.session_dir(),
+            home,
+            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR").map(std::path::PathBuf::from),
+        };
+        let ready = shell_env::ShellEnv::ready(cx);
+        self.switch_agent = cx.spawn(async move |this, cx| {
+            let env = ready.await;
+            let session = cx
+                .background_executor()
+                .spawn(async move { switch.session(|| crate::open::Opencode::find(&env)) })
+                .await;
+            this.update(cx, |this, cx| {
+                let unchanged = this.session.drafts().current().is_some_and(|current| {
+                    current.id == draft.id && current.meta.backend == draft.meta.backend
+                });
+                if !unchanged {
+                    return;
+                }
+                let switched = session.and_then(|(backend, settings)| {
+                    this.session
+                        .drafts_mut()
+                        .set_backend(&draft.id, backend, settings)
+                });
+                if let Err(err) = switched {
+                    this.show_error(format!("Couldn't switch agents: {err:#}"), cx);
+                    return;
+                }
+                let draft = this.session.drafts().current().cloned();
+                if let Some(draft) = &draft {
+                    this.chat.update(cx, |chat, cx| chat.restart(draft, cx));
+                }
+                // Selection calls use the draft's agent.
+                this.selection
+                    .update(cx, |selection, _| selection.refresh_draft(draft));
+                cx.notify();
+            })
+            .ok();
         });
-        if let Err(err) = switched {
-            self.show_error(format!("Couldn't switch agents: {err:#}"), cx);
-            return;
-        }
-        let draft = self.session.drafts().current().cloned();
-        if let Some(draft) = &draft {
-            self.chat.update(cx, |chat, cx| chat.restart(draft, cx));
-        }
-        // Selection calls use the draft's agent.
-        self.selection
-            .update(cx, |selection, _| selection.refresh_draft(draft));
     }
 
     /// Shows what the selected draft's agent is doing: the editor is
@@ -2014,7 +2048,7 @@ impl Chrome {
                             .rounded(px(6.))
                             .hover(|style| style.bg(palette.hover))
                             .active(|style| style.opacity(0.8))
-                            .tooltip(crate::tooltip::text(if self.show_sidebar {
+                            .tooltip(draftmux_ui::tooltip::text(if self.show_sidebar {
                                 editor::by_platform!("Hide Sidebar (⌘\\)", "Hide Sidebar (Ctrl+\\)")
                             } else {
                                 editor::by_platform!("Show Sidebar (⌘\\)", "Show Sidebar (Ctrl+\\)")
@@ -2085,7 +2119,7 @@ impl Chrome {
                     .group("toggle-editor")
                     .hover(|style| style.bg(palette.hover))
                     .active(|style| style.opacity(0.8))
-                    .tooltip(crate::tooltip::text(if self.show_editor {
+                    .tooltip(draftmux_ui::tooltip::text(if self.show_editor {
                         editor::by_platform!("Hide Markdown (⌥⌘E)", "Hide Markdown (Ctrl+Alt+E)")
                     } else {
                         editor::by_platform!("Show Markdown (⌥⌘E)", "Show Markdown (Ctrl+Alt+E)")
@@ -2114,7 +2148,7 @@ impl Chrome {
                     .group("toggle-preview")
                     .hover(|style| style.bg(palette.hover))
                     .active(|style| style.opacity(0.8))
-                    .tooltip(crate::tooltip::text(if self.show_preview {
+                    .tooltip(draftmux_ui::tooltip::text(if self.show_preview {
                         editor::by_platform!("Hide Preview (⌥⌘P)", "Hide Preview (Ctrl+Alt+P)")
                     } else {
                         editor::by_platform!("Show Preview (⌥⌘P)", "Show Preview (Ctrl+Alt+P)")
@@ -2338,6 +2372,7 @@ fn github_menu_panel(
         action: Some(target),
         detail: detail.map(Into::into),
         heading: false,
+        icon: None,
     };
     let items = [
         item("Comment, Issue or PR", None, Target::Github),
@@ -2364,18 +2399,6 @@ fn github_menu_panel(
                 .ok();
         },
     )
-}
-
-/// A box shadow of `color` moved down by `y`. A zero blur with a spread draws
-/// a hairline ring.
-pub(crate) fn shadow(color: Hsla, y: f32, blur: f32, spread: f32) -> BoxShadow {
-    BoxShadow {
-        color,
-        offset: point(px(0.), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-        inset: false,
-    }
 }
 
 /// The sidebar strip, shared by the toolbar and the body so the two read as

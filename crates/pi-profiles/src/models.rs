@@ -1,4 +1,3 @@
-use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,27 +11,8 @@ use crate::OmpProfile;
 
 /// A model as pi names it: provider and model ID, compared exactly. IDs
 /// differ between profiles (`anthropic/…` and `openrouter/…` for one model).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ModelRef {
-    pub provider: String,
-    pub id: String,
-}
-
-impl ModelRef {
-    pub fn new(provider: impl Into<String>, id: impl Into<String>) -> Self {
-        Self {
-            provider: provider.into(),
-            id: id.into(),
-        }
-    }
-}
-
-/// `provider/id`, as pi's `--model` takes it.
-impl fmt::Display for ModelRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.provider, self.id)
-    }
-}
+/// Its `provider/id` form is what pi's `--model` takes.
+pub use draftmux_agent::Model as ModelRef;
 
 /// Whether a profile has a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

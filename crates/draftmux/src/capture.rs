@@ -32,9 +32,9 @@ use gpui::{
 use markup::Document;
 
 use crate::assets;
-use crate::inline_text::{MarkHandlers, Segment};
 use crate::markup_view::{self, Marks, MarkupStyle, Redline, RedlineColors};
-use crate::theme::Palette;
+use draftmux_ui::inline_text::{MarkHandlers, Segment};
+use draftmux_ui::theme::Palette;
 
 /// Padding around the body in the image, matching the reference captures.
 const PAD: f32 = 16.;

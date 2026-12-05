@@ -24,14 +24,15 @@ use gpui::{
     deferred, div, linear_color_stop, linear_gradient, percentage, point, prelude::*, px, svg,
 };
 
+use super::Chrome;
 use super::preview::{Preview, PreviewRedline};
-use super::{Chrome, shadow};
 use crate::assets::CHEVRON_ICON;
 use crate::drafts::relative_time;
 use crate::markup_view::{self, Mapped, Redlined};
-use crate::menu::{MenuItem, menu_panel};
-use crate::scrollbar::{ScrollbarState, Source, scrollbar};
-use crate::theme::Palette;
+use draftmux_ui::menu::{MenuItem, menu_panel};
+use draftmux_ui::scrollbar::{ScrollbarState, Source, scrollbar};
+use draftmux_ui::shadow;
+use draftmux_ui::theme::Palette;
 
 actions!(
     review,
@@ -601,7 +602,7 @@ impl Chrome {
                 .when(open, |button| button.bg(palette.selected_row))
                 .hover(|style| style.bg(palette.hover))
                 .active(|style| style.opacity(0.8))
-                .tooltip(crate::tooltip::text(if open {
+                .tooltip(draftmux_ui::tooltip::text(if open {
                     editor::by_platform!("Close Review (⌘⇧E)", "Close Review (Ctrl+Shift+E)")
                 } else {
                     editor::by_platform!("Review Changes (⌘⇧E)", "Review Changes (Ctrl+Shift+E)")
@@ -779,7 +780,9 @@ impl Chrome {
             .when(menu_open, |button| button.bg(palette.hover))
             .hover(|style| style.bg(palette.hover))
             .active(|style| style.opacity(0.8))
-            .tooltip(crate::tooltip::text("Compare with an Earlier Version"))
+            .tooltip(draftmux_ui::tooltip::text(
+                "Compare with an Earlier Version",
+            ))
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(review) = &mut this.review {
                     review.menu_open = !review.menu_open;
@@ -834,7 +837,7 @@ impl Chrome {
                                 .text_color(palette.muted)
                                 .whitespace_nowrap()
                                 .when(selected.is_none(), |position| {
-                                    position.tooltip(crate::tooltip::text(format!(
+                                    position.tooltip(draftmux_ui::tooltip::text(format!(
                                         "{count} change{}. Click one or press ] to select it.",
                                         if count == 1 { "" } else { "s" }
                                     )))
@@ -852,12 +855,12 @@ impl Chrome {
                 // With no change selected it restores the before column.
                 .child(match selected {
                     Some(_) => bar_button("review-revert", "Revert", false, &palette)
-                        .tooltip(crate::tooltip::text("Revert This Change (R)"))
+                        .tooltip(draftmux_ui::tooltip::text("Revert This Change (R)"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.revert_change(window, cx)),
                         ),
                     None => bar_button("review-revert", "Restore", false, &palette)
-                        .tooltip(crate::tooltip::text("Go Back to the Before Column"))
+                        .tooltip(draftmux_ui::tooltip::text("Go Back to the Before Column"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.restore_before(window, cx)),
                         ),
@@ -873,7 +876,7 @@ impl Chrome {
                         selected.is_some(),
                         |button| {
                             button
-                                .tooltip(crate::tooltip::text(if kept {
+                                .tooltip(draftmux_ui::tooltip::text(if kept {
                                     "Mark as Not Reviewed (K)"
                                 } else {
                                     "Keep This Change (K)"
@@ -943,7 +946,7 @@ impl Chrome {
                         shadow(palette.primary_drop, 1., 1.5, 0.),
                     ])
                     .active(|style| style.opacity(0.8))
-                    .tooltip(crate::tooltip::text("Mark All as Reviewed and Close"))
+                    .tooltip(draftmux_ui::tooltip::text("Mark All as Reviewed and Close"))
                     .on_click(cx.listener(|this, _, window, cx| this.finish_review(window, cx)))
                     .child("Done"),
             )
@@ -961,6 +964,7 @@ impl Chrome {
             action: None,
             detail: None,
             heading: true,
+            icon: None,
         }];
         items.extend(edits.iter().enumerate().rev().map(|(ix, edit)| MenuItem {
             label: format!("“{}”", clip(&edit.prompt, 34)).into(),
@@ -969,6 +973,7 @@ impl Chrome {
             action: Some(Some(ix)),
             detail: Some(relative_time(edit.at, now).into()),
             heading: false,
+            icon: None,
         }));
         items.push(MenuItem {
             label: SharedString::default(),
@@ -977,6 +982,7 @@ impl Chrome {
             action: None,
             detail: None,
             heading: false,
+            icon: None,
         });
         items.push(MenuItem {
             label: "Restore the Before Column".into(),
@@ -985,6 +991,7 @@ impl Chrome {
             action: Some(None),
             detail: None,
             heading: false,
+            icon: None,
         });
         let pick = cx.entity().downgrade();
         let dismiss = cx.entity().downgrade();
@@ -1023,7 +1030,7 @@ impl Chrome {
             anchored()
                 .position(position + point(px(8.), px(16.)))
                 .snap_to_window_with_margin(px(8.))
-                .child(crate::tooltip::card(text, cx)),
+                .child(draftmux_ui::tooltip::card(text, cx)),
         ))
     }
 }
@@ -1085,7 +1092,7 @@ fn step_button(
         .group(id)
         .hover(|style| style.bg(palette.hover))
         .active(|style| style.opacity(0.8))
-        .tooltip(crate::tooltip::text(tooltip))
+        .tooltip(draftmux_ui::tooltip::text(tooltip))
         .on_click(on_click)
         .child(
             svg()

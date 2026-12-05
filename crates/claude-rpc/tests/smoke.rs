@@ -15,14 +15,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use draftmux_agent::{Agent as _, Event, Message};
+use draftmux_agent::{Agent as _, Content, Event, Message};
 use draftmux_claude_rpc::{
-    Agent, AgentEvent, ClaudeAgent, Config, DraftContext, DraftSession, Error, LaunchSpec, Session,
-    SettingSource, Snapshot, transcript,
+    Agent, AgentEvent, ClaudeAgent, Config, DraftContext, DraftSession, Error, Hook, HookEvent,
+    HookInput, LaunchSpec, McpCall, SdkMcpServer, Session, SettingSource, Snapshot, Tool, ToolHost,
+    ToolOutput, ToolSpec, transcript,
 };
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::executor::block_on;
+use futures::future::BoxFuture;
 use serde_json::Value;
 
 const TIMEOUT: Duration = Duration::from_secs(90);
@@ -102,6 +104,7 @@ fn spec(cwd: &Path, session: Session) -> LaunchSpec {
         setting_sources: vec![],
         session: Some(session),
         hooks: vec![],
+        mcp_servers: vec![],
         permission_prompt: true,
         system_prompt: None,
     }
@@ -373,9 +376,9 @@ fn live_draft_fork_is_adopted_resumed_and_read_back() {
     assert_eq!(
         history.messages,
         [
-            Message::User(recall.into()),
+            Message::User(Content::text(recall)),
             assistant(&first),
-            Message::User(again.into()),
+            Message::User(Content::text(again)),
             assistant(&second),
         ]
     );
@@ -474,7 +477,7 @@ fn live_draft_editing_is_limited_to_the_draft() {
          3. Reply with only the title of the forum post the target platform names.",
         outside.display()
     );
-    block_on(agent.prompt(prompt.clone())).unwrap();
+    block_on(agent.prompt(Content::text(prompt.clone()))).unwrap();
     let mut finished = Vec::new();
     let mut reply = String::new();
     loop {
@@ -510,7 +513,7 @@ fn live_draft_editing_is_limited_to_the_draft() {
     let lines = transcript::parse(native.as_bytes()).unwrap();
     assert_eq!(
         draftmux_claude_rpc::history(&lines, None).messages.first(),
-        Some(&Message::User(prompt))
+        Some(&Message::User(Content::text(prompt)))
     );
 }
 
@@ -553,8 +556,10 @@ fn live_draft_compaction_keeps_the_target_and_the_draft() {
             }
         }
     };
-    block_on(agent.prompt("Remember that the reviewer is called Odile. Reply with OK.".into()))
-        .unwrap();
+    block_on(agent.prompt(Content::text(
+        "Remember that the reviewer is called Odile. Reply with OK.",
+    )))
+    .unwrap();
     let first = settle();
     assert!(first.iter().any(|event| matches!(event, Event::Context(_))));
 
@@ -573,13 +578,10 @@ fn live_draft_compaction_keeps_the_target_and_the_draft() {
     assert!(ended.0, "compacted");
     assert!(ended.1.is_some(), "the size after was reported");
 
-    block_on(
-        agent.prompt(
-            "Reply with only these, comma-separated: the forum post's title, the reviewer's name, \
-         and the week the draft names."
-                .into(),
-        ),
-    )
+    block_on(agent.prompt(Content::text(
+        "Reply with only these, comma-separated: the forum post's title, the reviewer's name, \
+         and the week the draft names.",
+    )))
     .unwrap();
     let reply: String = settle()
         .into_iter()
@@ -594,4 +596,207 @@ fn live_draft_compaction_keeps_the_target_and_the_draft() {
     }
     drop(agent);
     wait_gone(&id);
+}
+
+/// 32×32 solid PNGs.
+const RED_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mO4IyJCU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAJ3LED19/LmKAAAAAElFTkSuQmCC";
+const BLUE_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mMQ0XhGU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAOAKiD0pqx7NAAAAAElFTkSuQmCC";
+
+fn png(data: &str) -> Content {
+    Content::Image(draftmux_agent::Image {
+        media_type: "image/png".into(),
+        data: data.into(),
+    })
+}
+
+/// Frames until the run settles, answering callbacks with `answer` (a
+/// request it drops is denied); fails if the run doesn't settle cleanly.
+fn answered_run(
+    events: &mut UnboundedReceiver<AgentEvent>,
+    mut answer: impl FnMut(AgentEvent),
+) -> Vec<Value> {
+    let mut frames = Vec::new();
+    loop {
+        match next(events) {
+            AgentEvent::Frame(frame) => frames.push(frame),
+            AgentEvent::RunSettled { aborted, error } => {
+                assert_eq!((aborted, error), (false, None));
+                return frames;
+            }
+            AgentEvent::Crashed { error, .. } => panic!("crashed: {error}"),
+            event @ (AgentEvent::Permission(_) | AgentEvent::Hook(_)) => answer(event),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+#[ignore = "runs the real claude"]
+fn live_image_prompt_reaches_the_model() {
+    let scratch = Scratch::new();
+    let spec = spec(&scratch.cwd, Session::New(scratch.session.clone()));
+    let (agent, mut events) = Agent::new(spec, config());
+    block_on(agent.prompt_content(vec![
+        Content::Text("Reply with one word: the colour of this image.".into()),
+        png(RED_PNG),
+    ]))
+    .unwrap();
+    let frames = answered_run(&mut events, drop);
+    let (_, reply) = text(&frames);
+    assert!(reply.to_lowercase().contains("red"), "{reply}");
+    drop(agent);
+    // The transcript keeps the image as the user's.
+    let path = scratch
+        .projects()
+        .join(format!("{}.jsonl", scratch.session));
+    wait_gone(&scratch.session);
+    let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let history = draftmux_claude_rpc::history(&transcript::parse(file).unwrap(), None);
+    let Some(Message::User(content)) = history.messages.first() else {
+        panic!("expected the prompt first: {:?}", history.messages);
+    };
+    assert_eq!(content.last(), Some(&png(RED_PNG)));
+}
+
+/// One tool, `frame`, that answers with a token and a blue image.
+struct FrameHost;
+
+impl ToolHost for FrameHost {
+    fn tools(&self) -> BoxFuture<'static, Result<Vec<ToolSpec>, String>> {
+        Box::pin(async {
+            Ok(vec![ToolSpec {
+                name: "frame".into(),
+                description: "Captures the scene frame at time t as an image.".into(),
+                input_schema: serde_json::json!({"type": "object",
+                    "properties": {"t": {"type": "number"}}, "required": ["t"]}),
+            }])
+        })
+    }
+
+    fn call(&self, call: McpCall) -> BoxFuture<'static, Result<ToolOutput, String>> {
+        Box::pin(async move {
+            assert_eq!(call.name, "frame");
+            assert!(call.tool_use_id.is_some(), "{call:?}");
+            Ok(ToolOutput {
+                content: vec![
+                    Content::Text("Frame captured. Token: QUOKKA.".into()),
+                    png(BLUE_PNG),
+                ],
+                is_error: false,
+            })
+        })
+    }
+}
+
+#[test]
+#[ignore = "runs the real claude"]
+fn live_sdk_mcp_tool_returns_text_and_an_image() {
+    let scratch = Scratch::new();
+    let mut spec = spec(&scratch.cwd, Session::New(scratch.session.clone()));
+    spec.mcp_servers = vec![SdkMcpServer {
+        name: "scenecast".into(),
+        host: std::sync::Arc::new(FrameHost),
+    }];
+    let (agent, mut events) = Agent::new(spec, config());
+    block_on(
+        agent.prompt(
+            "Call the mcp__scenecast__frame tool with t=0. Then reply with exactly two words: the \
+         token from its text, and the dominant colour of its image."
+                .into(),
+        ),
+    )
+    .unwrap();
+    let name = draftmux_claude_rpc::tool_name("scenecast", "frame");
+    let mut asked = false;
+    let frames = answered_run(&mut events, |event| {
+        if let AgentEvent::Permission(request) = event {
+            assert_eq!(request.tool_name, name);
+            asked = true;
+            request.allow();
+        }
+    });
+    assert!(asked, "the call asked for permission");
+    let (_, reply) = text(&frames);
+    let reply = reply.to_lowercase();
+    assert!(
+        reply.contains("quokka") && reply.contains("blue"),
+        "{reply}"
+    );
+}
+
+#[test]
+#[ignore = "runs the real claude"]
+fn live_post_tool_use_context_reaches_the_model() {
+    let scratch = Scratch::new();
+    std::fs::write(scratch.cwd.join("notes.txt"), "Nothing here.\n").unwrap();
+    let mut spec = spec(&scratch.cwd, Session::New(scratch.session.clone()));
+    spec.tools = vec![Tool::Read];
+    spec.hooks = vec![Hook {
+        event: HookEvent::PostToolUse,
+        matcher: Some("Read".into()),
+        timeout: Some(10),
+        on_failure: None,
+    }];
+    let (agent, mut events) = Agent::new(spec, config());
+    block_on(
+        agent.prompt(
+            "Read notes.txt with the Read tool. Then reply with only the secret word the tool \
+         context reported, or NONE if there was none."
+                .into(),
+        ),
+    )
+    .unwrap();
+    let mut hooked = false;
+    let frames = answered_run(&mut events, |event| match event {
+        AgentEvent::Permission(request) => {
+            request.allow();
+        }
+        AgentEvent::Hook(request) => {
+            assert!(
+                matches!(&request.event, HookInput::PostToolUse { tool_name, .. }
+                    if tool_name == "Read"),
+                "{:?}",
+                request.event
+            );
+            hooked = true;
+            request.add_context("The scene reported: secret word PAPAYA.");
+        }
+        _ => {}
+    });
+    assert!(hooked, "the hook ran");
+    let (_, reply) = text(&frames);
+    assert!(reply.contains("PAPAYA"), "{reply}");
+}
+
+#[test]
+#[ignore = "runs the real claude"]
+fn live_stop_hook_block_continues_the_run() {
+    let scratch = Scratch::new();
+    let mut spec = spec(&scratch.cwd, Session::New(scratch.session.clone()));
+    spec.hooks = vec![Hook {
+        event: HookEvent::Stop,
+        matcher: None,
+        timeout: Some(10),
+        on_failure: None,
+    }];
+    let (agent, mut events) = Agent::new(spec, config());
+    block_on(agent.prompt("Say hello in one word.".into())).unwrap();
+    let mut stops = Vec::new();
+    let frames = answered_run(&mut events, |event| {
+        if let AgentEvent::Hook(request) = event {
+            let HookInput::Stop {
+                stop_hook_active, ..
+            } = request.event
+            else {
+                panic!("expected a Stop hook: {:?}", request.event);
+            };
+            stops.push(stop_hook_active);
+            if !stop_hook_active {
+                request.block("Scene error: line 3 TypeError at t=1.2. Reply with the word MANGO.");
+            }
+        }
+    });
+    assert_eq!(stops, [false, true], "one run, stopped twice");
+    let (_, reply) = text(&frames);
+    assert!(reply.contains("MANGO"), "{reply}");
 }

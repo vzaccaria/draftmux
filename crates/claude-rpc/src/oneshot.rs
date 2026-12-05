@@ -22,12 +22,19 @@
 //! no transcript for either session and still answer from the conversation,
 //! including one with tool calls, when run this way.
 //!
+//! [`Oneshot`] runs through the [`draftmux_agent::generation`] contract,
+//! decoding the stream-json frames into its events.
+//!
 //! [`instructions`]: crate::instructions
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
+use draftmux_agent::generation::{self, Cancelled, Event, Failure, Stop, Usage};
+use draftmux_process::{Lines, Spawned};
 use serde_json::Value;
 
 use crate::instructions;
@@ -35,8 +42,8 @@ use crate::launch::{apply_login, clean_command, home};
 use crate::protocol::{result_aborted, result_error};
 use crate::session::{DraftSession, Snapshot};
 
-/// A request on a draft's session. The prompt goes on stdin as
-/// [`Oneshot::input`] and the reply comes as stream-json on stdout.
+/// A request on a draft's session. The prompt goes on stdin as a
+/// stream-json user message and the reply comes as stream-json on stdout.
 pub struct Oneshot {
     /// The `claude` executable, as for [`LaunchSpec::program`](crate::LaunchSpec::program).
     pub program: PathBuf,
@@ -52,19 +59,12 @@ pub struct Oneshot {
 
 impl Oneshot {
     /// What to write to stdin for `prompt`, before closing it.
-    pub fn input(prompt: &str) -> String {
+    fn input(prompt: &str) -> String {
         let message = serde_json::json!({
             "type": "user",
             "message": {"role": "user", "content": prompt},
         });
         format!("{message}\n")
-    }
-
-    /// The file holding the conversation the request continues; `None`
-    /// before the session has started.
-    pub fn conversation(&self) -> Result<Option<PathBuf>, String> {
-        let storage = self.session.storage(&home(self.env.iter()));
-        self.session.conversation(&storage)
     }
 
     /// The command, once the conversation so far is copied into `temp`,
@@ -130,7 +130,7 @@ impl Oneshot {
 
 /// What a stdout frame of a request means for its reply.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Reply<'a> {
+enum Reply<'a> {
     /// A new assistant message, which replaces any text so far, such as the
     /// one claude asks for after a reply with nothing but thinking.
     Message,
@@ -144,7 +144,7 @@ pub enum Reply<'a> {
 }
 
 impl<'a> Reply<'a> {
-    pub fn of(frame: &'a Value) -> Reply<'a> {
+    fn of(frame: &'a Value) -> Reply<'a> {
         match frame["type"].as_str() {
             Some("stream_event") => {
                 let event = &frame["event"];
@@ -176,6 +176,141 @@ impl<'a> Reply<'a> {
                 Ok(frame["result"].as_str().unwrap_or_default())
             }),
             _ => Reply::Other,
+        }
+    }
+}
+
+/// The most a line of Claude Code's output may hold.
+const MAX_BYTES: usize = 1024 * 1024;
+
+impl generation::Oneshot for Oneshot {
+    /// The file holding the conversation the request continues; `None`
+    /// before the session has started.
+    fn conversation(&self) -> Result<Option<PathBuf>, String> {
+        let storage = self.session.storage(&home(self.env.iter()));
+        self.session.conversation(&storage)
+    }
+
+    fn start(self: Box<Self>, temp_parent: &Path) -> Result<Box<dyn generation::Started>, String> {
+        let temp = tempfile::Builder::new()
+            .prefix("draftmux-selection-")
+            .tempdir_in(temp_parent)
+            .map_err(|err| format!("Couldn't create a temporary session directory: {err}"))?;
+        let command = self.command(temp.path())?;
+        Ok(Box::new(Started {
+            process: Spawned::spawn("Claude Code", command, true)?,
+            _temp: temp,
+        }))
+    }
+}
+
+/// Claude Code started on its conversation copy, waiting for the prompt on
+/// stdin.
+struct Started {
+    // Dropped before the directory, so claude has exited when it goes.
+    process: Spawned,
+    _temp: tempfile::TempDir,
+}
+
+impl generation::Started for Started {
+    fn exited(&mut self) -> bool {
+        self.process.exited()
+    }
+
+    fn run(
+        self: Box<Self>,
+        prompt: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+        on_event: &mut dyn FnMut(Event) -> Result<(), String>,
+    ) -> Result<(), Failure> {
+        let Started { process, _temp } = *self;
+        let input = Oneshot::input(prompt);
+        let mut lines = Lines::new(MAX_BYTES);
+        let mut decoder = Decoder::default();
+        let finished = process.finish(Some(&input), timeout, Some(cancel), |chunk| {
+            lines.feed(
+                chunk,
+                || "Claude Code's selection event was too large".to_owned(),
+                |line| decoder.line(line, on_event),
+            )
+        });
+        finished.map_err(|err| Failure::of(err, cancel, Cancelled::Terminated))?;
+        if lines.incomplete() {
+            return Err(Failure::Failed(
+                "Claude Code's selection event was incomplete".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A request's stream-json frames as [`Event`]s. Nothing after the request
+/// is done counts.
+#[derive(Default)]
+struct Decoder {
+    /// The current message has text.
+    wrote: bool,
+    done: bool,
+}
+
+impl Decoder {
+    fn line(
+        &mut self,
+        line: &[u8],
+        emit: &mut dyn FnMut(Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let frame: Value = serde_json::from_slice(line)
+            .map_err(|_| "Claude Code printed an invalid selection event".to_owned())?;
+        self.frame(&frame, emit)
+    }
+
+    fn frame(
+        &mut self,
+        frame: &Value,
+        emit: &mut dyn FnMut(Event) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.done {
+            return Ok(());
+        }
+        let event = &frame["event"];
+        if frame["type"] == "stream_event"
+            && event["type"] == "content_block_start"
+            && event["content_block"]["type"] == "thinking"
+        {
+            emit(Event::Thinking)?;
+        }
+        if frame["type"] == "result" {
+            let usage = &frame["usage"];
+            emit(Event::Usage(usage["input_tokens"].is_u64().then(|| {
+                let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+                Usage {
+                    input: count("input_tokens"),
+                    cache_read: count("cache_read_input_tokens"),
+                    cache_write: count("cache_creation_input_tokens"),
+                    output: count("output_tokens"),
+                }
+            })))?;
+        }
+        match Reply::of(frame) {
+            Reply::Message => {
+                self.wrote = false;
+                emit(Event::Reset)
+            }
+            Reply::TextBlock if self.wrote => emit(Event::Text("\n\n".into())),
+            Reply::Text(text) => {
+                self.wrote |= !text.is_empty();
+                emit(Event::Text(text.to_owned()))
+            }
+            Reply::Done(reply) => {
+                self.done = true;
+                emit(Event::Done(
+                    reply
+                        .map(|text| Some(text.to_owned()))
+                        .map_err(Stop::Reported),
+                ))
+            }
+            Reply::TextBlock | Reply::Other => Ok(()),
         }
     }
 }
@@ -423,5 +558,103 @@ mod tests {
         let cut = json!({"type": "result", "subtype": "success", "is_error": false,
             "result": "{\"alternatives\": [\"a", "stop_reason": "max_tokens"});
         assert!(matches!(Reply::of(&cut), Reply::Done(Err(e)) if e.contains("cut off")));
+    }
+
+    fn decode(frames: &[Value]) -> Vec<Event> {
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        for frame in frames {
+            let mut line = serde_json::to_vec(frame).unwrap();
+            line.push(b'\n');
+            decoder
+                .line(&line, &mut |event| {
+                    events.push(event);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        events
+    }
+
+    fn delta(text: &str) -> Value {
+        json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text}}})
+    }
+
+    fn result(text: &str) -> Value {
+        json!({"type":"result","subtype":"success","is_error":false,"result":text,"stop_reason":"end_turn"})
+    }
+
+    #[test]
+    fn messages_reset_and_the_result_decides() {
+        let start = json!({"type":"stream_event","event":{"type":"message_start","message":{}}});
+        let text_block = json!({"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text","text":""}}});
+        let mut done = result("final");
+        done["usage"] = json!({"input_tokens": 4, "cache_read_input_tokens": 193973,
+            "cache_creation_input_tokens": 391, "output_tokens": 96});
+        let events = decode(&[
+            start.clone(),
+            text_block.clone(),
+            delta("old"),
+            text_block.clone(),
+            // A message claude asks for after a reply it couldn't use.
+            start,
+            text_block,
+            delta("new"),
+            done,
+            // Nothing after the result counts.
+            result("late"),
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Reset,
+                Event::Text("old".into()),
+                Event::Text("\n\n".into()),
+                Event::Reset,
+                Event::Text("new".into()),
+                Event::Usage(Some(Usage {
+                    input: 4,
+                    cache_read: 193973,
+                    cache_write: 391,
+                    output: 96,
+                })),
+                Event::Done(Ok(Some("final".into()))),
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_are_reported_in_claude_s_words() {
+        let cut = json!({"type":"result","subtype":"success","is_error":false,"result":"{","stop_reason":"max_tokens"});
+        assert_eq!(
+            decode(&[cut]),
+            [
+                Event::Usage(None),
+                Event::Done(Err(Stop::Reported(
+                    "Claude Code's reply was cut off".into()
+                ))),
+            ]
+        );
+        let login = json!({"type":"assistant","error":"authentication_failed","message":{}});
+        let events = decode(&[login, result("ignored")]);
+        assert!(
+            matches!(&events[..], [Event::Done(Err(Stop::Reported(error)))] if error.contains("logged in")),
+            "{events:?}"
+        );
+        assert_eq!(
+            Decoder::default()
+                .line(b"nope\n", &mut |_| Ok(()))
+                .unwrap_err(),
+            "Claude Code printed an invalid selection event"
+        );
+    }
+
+    #[test]
+    fn thinking_starts_are_reported() {
+        let thinking = json!({"type": "stream_event", "event": {"type": "content_block_start",
+            "content_block": {"type": "thinking", "thinking": ""}}});
+        let delta = json!({"type": "stream_event", "event": {"type": "content_block_delta",
+            "delta": {"type": "thinking_delta", "thinking": ""}}});
+        assert_eq!(decode(&[thinking, delta]), [Event::Thinking]);
     }
 }

@@ -17,10 +17,11 @@ use gpui::{
     Transformation, Window, actions, div, font, percentage, prelude::*, px, svg,
 };
 
-use super::{Chrome, shadow};
+use super::Chrome;
 use crate::assets::{CHEVRON_ICON, CLOSE_ICON};
-use crate::selectable::{Key, Pos};
-use crate::theme::{self, Palette};
+use draftmux_ui::selectable::{Key, Pos};
+use draftmux_ui::shadow;
+use draftmux_ui::theme::{self, Palette};
 
 actions!(find, [Find, FindNext, FindPrevious, CloseFind]);
 
@@ -350,7 +351,7 @@ impl Chrome {
             )
             .child(
                 step_button("find-previous", true, found, palette)
-                    .tooltip(crate::tooltip::text(editor::by_platform!(
+                    .tooltip(draftmux_ui::tooltip::text(editor::by_platform!(
                         "Previous match (⇧↩)",
                         "Previous match (Shift+Enter)"
                     )))
@@ -358,7 +359,7 @@ impl Chrome {
             )
             .child(
                 step_button("find-next", false, found, palette)
-                    .tooltip(crate::tooltip::text(editor::by_platform!(
+                    .tooltip(draftmux_ui::tooltip::text(editor::by_platform!(
                         "Next match (↩)",
                         "Next match (Enter)"
                     )))
@@ -366,7 +367,7 @@ impl Chrome {
             )
             .child(
                 button("find-close", true, palette)
-                    .tooltip(crate::tooltip::text("Close (esc)"))
+                    .tooltip(draftmux_ui::tooltip::text("Close (esc)"))
                     .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))
                     .child(
                         svg()
@@ -513,7 +514,7 @@ fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::{Paragraphs, matches};
-    use crate::selectable::Pos;
+    use draftmux_ui::selectable::Pos;
 
     #[test]
     fn joined_paragraphs_map_to_their_places_and_back() {

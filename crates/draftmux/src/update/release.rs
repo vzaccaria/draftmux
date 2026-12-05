@@ -41,7 +41,7 @@ pub fn fetch_latest() -> Result<Option<Release>> {
     command
         .args(["--header", "Accept: application/vnd.github+json"])
         .arg(LATEST_RELEASE);
-    let body = match crate::process::run("curl", command, None, CHECK_TIMEOUT, None) {
+    let body = match draftmux_process::run("curl", command, None, CHECK_TIMEOUT, None) {
         Ok(body) => body,
         Err(err) if is_not_found(&err) => return Ok(None),
         Err(err) => bail!(err),
@@ -108,7 +108,7 @@ fn parse_release(release: GithubRelease) -> Result<Release> {
 pub fn fetch_text(url: &str) -> Result<String> {
     let mut command = curl(MAX_RESPONSE_BYTES);
     command.arg(url);
-    crate::process::run("curl", command, None, CHECK_TIMEOUT, None).map_err(|err| anyhow!(err))
+    draftmux_process::run("curl", command, None, CHECK_TIMEOUT, None).map_err(|err| anyhow!(err))
 }
 
 /// Downloads `url` to `path`.
@@ -116,7 +116,7 @@ pub fn fetch_text(url: &str) -> Result<String> {
 pub fn download(url: &str, path: &Path) -> Result<()> {
     let mut command = curl(MAX_DOWNLOAD_BYTES);
     command.arg("--output").arg(path).arg(url);
-    crate::process::run("curl", command, None, DOWNLOAD_TIMEOUT, None)
+    draftmux_process::run("curl", command, None, DOWNLOAD_TIMEOUT, None)
         .map_err(|err| anyhow!(err))?;
     if !path.is_file() {
         bail!("the download of {url} wrote nothing");

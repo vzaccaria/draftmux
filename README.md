@@ -7,21 +7,22 @@ the issue or the Slack update. But refining that message inside an agent
 harness sucks.
 
 Draftmux is an editor built for iterating on a message with an agent. Hand the
-message off from Claude Code or pi, and it opens next to a live preview of how
-it will look on GitHub, in Slack or wherever it's going. Edit it by hand,
-rewrite a selection with one click, or ask an agent forked from your session
-for changes in chat. When it's ready, tell your original agent it's done,
-and it uses the text exactly as you left it.
+message off from Claude Code, pi, opencode or Google Antigravity, and it opens
+next to a live preview of how it will look on GitHub, in Slack or wherever it's
+going. Edit it by hand, rewrite a selection with one click, or ask an agent
+forked from your session for changes in chat. When it's ready, tell your
+original agent it's done, and it uses the text exactly as you left it.
 
 https://github.com/user-attachments/assets/c01af06e-e89b-432c-b077-e68d4e0b0148
 
 ## Features
 
 - **Starts from your conversation.** The first draft is written by a fork of
-  your pi or Claude Code session, so it already knows what you've been working
-  on.
+  your pi, Claude Code or opencode session, so it already knows what you've
+  been working on.
 - **An agent that edits with you.** Ask for changes in chat, to the whole draft
-  or only the passages you've selected. On pi, your skills come along.
+  or only the passages you've selected. On pi and opencode, your skills come
+  along.
 - **A preview of the destination.** See the draft as it will look on GitHub, in
   Slack, as rich text, as a Letterbox email or as plain text while you write.
 - **Alternatives for any passage.** Select text for rewordings, a shorter or
@@ -67,7 +68,7 @@ Draftmux keeps itself up to date either way.
 To install from the disk image instead, download the `.dmg` from the
 [latest release](https://github.com/raine/draftmux/releases/latest) and drag
 Draftmux into Applications. The disk image doesn't install the `draftmux`
-command that the Pi and Claude Code skills run: open Draftmux from
+command that the agent skills run: open Draftmux from
 Applications and choose **Draftmux › Install Command Line Tool…**, which the
 first launch also offers. It links the command into `/usr/local/bin`, which
 is on the PATH by default, and asks for an administrator password when that
@@ -98,22 +99,29 @@ profile.
 ### Agents
 
 Drafts are written by [pi](https://github.com/earendil-works/pi),
-[oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`) or Claude Code 2.1.293
-or later.
+[oh-my-pi](https://github.com/can1357/oh-my-pi) (`omp`), Claude Code 2.1.293 or
+later, Google Antigravity's `agy` 1.5.0 or later, or
+[opencode](https://opencode.ai) 2 or later. opencode 1 isn't supported.
+
+Draftmux looks for opencode 2 as `opencode2` or `opencode` on your login
+shell's PATH, then in `~/.opencode/bin` and, on macOS, in the OpenCode app. If
+it finds only opencode 1, `draftmux open` says so and creates nothing. Set
+`DRAFTMUX_OPENCODE` to the path of opencode 2 to use that one instead.
 
 Editing, previews, copying and Markdown formatting of GitHub and rich-text
 drafts work without any of them.
 
 ## Quick start
 
-1. Install the agent skill for Claude Code, pi and omp:
+1. Install the agent skill for Claude Code, pi, omp, opencode and Antigravity:
 
    ```sh
    draftmux skill install
    ```
 
 2. In an agent session, hand the message off: `/draftmux PR description` in
-   Claude Code, or `/skill:draftmux PR description` in pi and omp.
+   Claude Code or Antigravity's `agy`, `/skill:draftmux PR description` in pi
+   and omp, or `@draftmux PR description` in opencode.
 
 3. Polish the draft in Draftmux.
 
@@ -122,13 +130,25 @@ drafts work without any of them.
 
 ## Choosing the agent
 
-A draft runs on the agent of the session it came from: pi sessions continue on
-pi, omp sessions on omp and Claude Code sessions on Claude Code. To draft
-Claude Code sessions on pi instead, converted from the transcript, set Backend
-to pi in Settings, globally or for one directory. For a single draft, ask the
-skill (`/draftmux PR description, on pi`) or pass `--backend pi` or
-`--backend claude` to `draftmux open`. A draft stays on the agent it was
-created with.
+A handed-off draft runs on the agent of the session it came from and stays on
+the agent it was created with: pi sessions continue on pi, omp sessions on omp
+and Claude Code sessions on Claude Code. To draft a Claude Code session on pi
+or omp instead (converted from the transcript), a pi session on omp, or to
+draft on Antigravity, set Backend in Settings, globally or for one directory.
+For a single draft, ask the skill (`/draftmux PR description, on pi`) or pass
+`--backend pi`, `--backend omp`, `--backend claude`, `--backend agy` or
+`--backend opencode` to `draftmux open`.
+
+Three limits apply: opencode sessions always continue on opencode, omp sessions
+continue on pi only from a summary hand-off (pi can't open them), and any draft
+from or on Antigravity starts from a summary hand-off (Draftmux doesn't read
+agy's conversations). A hand-off from Antigravity can target any agent,
+including opencode.
+
+A blank draft or a file opened for editing has no session to continue, so it
+can move to another agent: click the agent name above the chat and pick pi,
+omp, Claude Code, Antigravity or OpenCode, whichever Draftmux can run. The new
+agent starts a new conversation, and the draft's text stays as it is.
 
 ## How it works with pi
 
@@ -175,6 +195,52 @@ created with.
   model.
 - If Draftmux can't run Claude Code, `open` reports an error instead of
   switching to pi.
+
+## How it works with Antigravity
+
+- The draft starts a new Antigravity session from the hand-off summary and,
+  for a pi or Claude Code session, the path of the session it came from,
+  which the agent can read for details. Draftmux drives `agy acp`, one process
+  per draft, with your own login and settings.
+- Draftmux approves each file change through agy's permission requests and
+  refuses changes to anything but the draft. Reading files and running shell
+  commands are allowed. If agy's own settings approve a file change without
+  asking, the draft's agent stops and Draftmux names the setting to change:
+  `permissions.allow` or `toolPermission` in
+  `~/.gemini/antigravity-cli/settings.json`.
+- The model chip picks the draft's model and thinking level, and the draft
+  keeps the choice.
+- Selection actions run in a new Antigravity session given the draft's
+  summary. Draftmux deletes that session afterwards with
+  `agy conversations clean`. The draft's own session stays in agy's
+  conversation list.
+- A hand-off from an agy session works in the directory agy's shell is in, and
+  its agent gets only the hand-off summary, not the conversation. `draftmux
+  skill install` puts the skill in `~/.gemini/config/skills` unless agy already
+  reads it from `~/.agents/skills`.
+
+## How it works with opencode
+
+- Each draft continues your conversation in an archived fork of your opencode
+  session, so it stays out of opencode's session list. Your original session is
+  untouched.
+- Draftmux starts an opencode 2 server for each draft (`opencode serve
+  --stdio`) in the session's directory, with your own opencode config, so your
+  logins, models and skills apply.
+- opencode may read files and run shell commands but edit only the draft. Its
+  permissions are stored with the draft's session, so your opencode config is
+  left alone.
+- New drafts use the session's model unless Settings sets an OpenCode drafting
+  model, with its variant. The model chip changes a draft's model and variant.
+- Selection actions ask the draft's session for a one-off answer without adding
+  to its history. With an OpenCode selection model set in Settings, the answer
+  comes from a temporary copy of the session on that model, deleted afterwards.
+- Compacting uses opencode's own summary, so Draftmux's compaction instructions
+  don't apply.
+- A summary hand-off, or a draft switched to opencode, starts a new archived
+  session using the OpenCode drafting model, or the source session's or
+  opencode's default. A summary hand-off's agent can read files but not the
+  original conversation.
 
 ## Configuration
 

@@ -54,6 +54,7 @@ impl Harness {
             setting_sources: vec![],
             session: Some(Session::New("00000000-0000-4000-8000-000000000000".into())),
             hooks: vec![],
+            mcp_servers: vec![],
             permission_prompt: false,
             system_prompt: None,
         };
@@ -96,7 +97,7 @@ impl Harness {
     }
 
     fn prompt(&self, text: &str) {
-        block_on(self.agent().prompt(text.into())).unwrap();
+        block_on(self.agent().prompt(draftmux_agent::Content::text(text))).unwrap();
     }
 
     fn next(&self) -> Event {
@@ -401,7 +402,10 @@ fn an_interrupted_or_crashed_write_counts_only_if_it_landed() {
     let Some(Event::Crashed { failed_prompt, .. }) = events.last() else {
         unreachable!();
     };
-    assert_eq!(failed_prompt.as_deref(), Some("b"));
+    assert_eq!(
+        failed_prompt.as_ref(),
+        Some(&draftmux_agent::Content::text("b"))
+    );
 }
 
 #[test]
@@ -802,7 +806,7 @@ fn compaction_reports_its_start_end_and_the_size_after() {
 fn a_summary_goes_after_the_users_instructions() {
     let summary = draftmux_agent::summary_message(
         "The reviewer is Odile.",
-        Path::new("/home/u/.claude/projects/p/s.jsonl"),
+        Some(Path::new("/home/u/.claude/projects/p/s.jsonl")),
     );
     let block = instructions_block(Path::new("/d/draft.md"), "Be brief.", Some(&summary));
     let instructions = block.find("Be brief.").unwrap();

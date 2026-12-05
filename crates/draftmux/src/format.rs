@@ -12,8 +12,8 @@ use gpui::{
 };
 
 use crate::assets::CHEVRON_ICON;
-use crate::menu::{MenuItem, menu_panel};
-use crate::theme;
+use draftmux_ui::menu::{MenuItem, menu_panel};
+use draftmux_ui::theme;
 
 actions!(format, [Format]);
 
@@ -292,6 +292,7 @@ impl Formatter {
             action: Some(wrap),
             detail: None,
             heading: false,
+            icon: None,
         };
         let items = [
             item(format!("Wrap at {WRAP_WIDTH} Columns"), Wrap::Always),

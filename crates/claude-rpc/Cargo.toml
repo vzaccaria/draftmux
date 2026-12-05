@@ -11,6 +11,7 @@ draftmux-process = { path = "../process" }
 futures = "0.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tempfile = "3.27.0"
 
 # Scripted stand-in for claude used by the integration tests.
 [[bin]]
@@ -27,5 +28,4 @@ libc = "0.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 draftmux-core = { path = "../core" }
 draftmux-storage = { path = "../storage" }
-tempfile = "3.27.0"
 uuid = { version = "1.29.1", features = ["v4"] }

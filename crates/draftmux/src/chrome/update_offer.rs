@@ -11,10 +11,11 @@ use gpui::{
 use markup::Document;
 use semver::Version;
 
-use super::{Chrome, shadow};
+use super::Chrome;
 use crate::markup_view::{self, MarkupStyle};
-use crate::theme::{self, Palette, hex};
 use crate::update::{self, CURRENT_VERSION, Release, Updater};
+use draftmux_ui::shadow;
+use draftmux_ui::theme::{self, Palette, hex};
 
 gpui::actions!(update_card, [CloseUpdateCard]);
 
@@ -121,7 +122,7 @@ impl Chrome {
                     .text_color(palette.accent)
                     .hover(|style| style.opacity(0.85))
                     .active(|style| style.opacity(0.7))
-                    .tooltip(crate::tooltip::text(tooltip))
+                    .tooltip(draftmux_ui::tooltip::text(tooltip))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Only opens: the mouse-down already closed an open card.
                     .on_click(cx.listener(|this, _, window, cx| {

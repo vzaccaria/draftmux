@@ -2,9 +2,10 @@
 //! the lifecycle reads. Conversation frames stay `serde_json::Value`, so
 //! fields and frame types the CLI adds pass through.
 
+use draftmux_agent::Content;
 use serde_json::{Value, json};
 
-use crate::launch::PreToolUseHook;
+use crate::launch::{Hook, HookEvent, OnFailure};
 
 /// What a process reported at `initialize`. The response also holds
 /// account details, which are dropped.
@@ -14,6 +15,8 @@ pub struct Init {
     /// claude confirmed it registered the hooks sent with `initialize`
     /// (`hooks_applied`).
     pub hooks_applied: bool,
+    /// claude honors a hook's `onFailure` (`hook_on_failure_supported`).
+    pub hook_on_failure_supported: bool,
 }
 
 /// A model `set_model` accepts.
@@ -56,6 +59,7 @@ impl Init {
         Self {
             models,
             hooks_applied: response["hooks_applied"] == true,
+            hook_on_failure_supported: response["hook_on_failure_supported"] == true,
         }
     }
 }
@@ -84,18 +88,26 @@ pub(crate) fn control_error(id: &str, error: &str) -> String {
     }))
 }
 
-/// A user message: `text` alone, or after the `context` blocks.
-pub(crate) fn user_message(context: &[String], text: &str) -> String {
-    let content = if context.is_empty() {
-        json!(text)
-    } else {
-        let blocks: Vec<Value> = context
-            .iter()
-            .map(String::as_str)
-            .chain([text])
-            .map(|text| json!({"type": "text", "text": text}))
-            .collect();
-        json!(blocks)
+/// A user message: `content` after the `context` blocks. Text alone is
+/// sent as a string.
+pub(crate) fn user_message(context: &[String], content: &[Content]) -> String {
+    let content = match content {
+        [Content::Text(text)] if context.is_empty() => json!(text),
+        content => {
+            let blocks: Vec<Value> = context
+                .iter()
+                .map(|text| json!({"type": "text", "text": text}))
+                .chain(content.iter().map(|part| match part {
+                    Content::Text(text) => json!({"type": "text", "text": text}),
+                    Content::Image(image) => json!({"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": image.media_type,
+                        "data": image.data,
+                    }}),
+                }))
+                .collect();
+            json!(blocks)
+        }
     };
     line(json!({
         "type": "user",
@@ -113,9 +125,24 @@ pub(crate) fn permission_deny(message: &str) -> Value {
     json!({"behavior": "deny", "message": message})
 }
 
-/// No decision: the tool call proceeds to the usual permission checks.
+/// No decision: a tool call proceeds to the usual permission checks, and a
+/// run stops.
 pub(crate) fn hook_continue() -> Value {
     json!({})
+}
+
+/// Adds `context` for the model, after the tool call or ahead of it.
+pub(crate) fn hook_context(event: HookEvent, context: &str) -> Value {
+    json!({"hookSpecificOutput": {
+        "hookEventName": event.name(),
+        "additionalContext": context,
+    }})
+}
+
+/// For `Stop`, makes the model continue the run with `reason` as a user
+/// message; for `PostToolUse`, shows the model `reason`.
+pub(crate) fn hook_block(reason: &str) -> Value {
+    json!({"decision": "block", "reason": reason})
 }
 
 /// Blocks the call. An error response or a malformed decision would let it
@@ -133,23 +160,27 @@ pub(crate) fn hook_id(index: usize) -> String {
     format!("draftmux_hook_{index}")
 }
 
-/// The `hooks` field of `initialize`.
-pub(crate) fn hooks(hooks: &[PreToolUseHook]) -> Value {
-    let matchers: Vec<Value> = hooks
-        .iter()
-        .enumerate()
-        .map(|(i, hook)| {
-            let mut entry = json!({"hookCallbackIds": [hook_id(i)]});
-            if let Some(matcher) = &hook.matcher {
-                entry["matcher"] = json!(matcher);
-            }
-            if let Some(timeout) = hook.timeout {
-                entry["timeout"] = json!(timeout);
-            }
-            entry
-        })
-        .collect();
-    json!({ "PreToolUse": matchers })
+/// The `hooks` field of `initialize`: each event's matchers, in order.
+pub(crate) fn hooks(hooks: &[Hook]) -> Value {
+    let mut events = serde_json::Map::new();
+    for (i, hook) in hooks.iter().enumerate() {
+        let mut entry = json!({"hookCallbackIds": [hook_id(i)]});
+        if let Some(matcher) = &hook.matcher {
+            entry["matcher"] = json!(matcher);
+        }
+        if let Some(timeout) = hook.timeout {
+            entry["timeout"] = json!(timeout);
+        }
+        if let Some(on_failure) = hook.on_failure {
+            entry["onFailure"] = json!(match on_failure {
+                OnFailure::Continue => "continue",
+                OnFailure::Block => "block",
+            });
+        }
+        let matchers = events.entry(hook.event.name()).or_insert_with(|| json!([]));
+        matchers.as_array_mut().expect("an array").push(entry);
+    }
+    Value::Object(events)
 }
 
 /// Whether a run's `result` says it was interrupted (`aborted_streaming`,
@@ -218,6 +249,94 @@ mod tests {
             ]
         );
         assert!(!format!("{init:?}").contains("someone"));
+    }
+
+    #[test]
+    fn hooks_are_registered_per_event_with_their_callback_ids() {
+        let hook = |event, matcher: Option<&str>, on_failure| Hook {
+            event,
+            matcher: matcher.map(str::to_owned),
+            timeout: Some(5),
+            on_failure,
+        };
+        let registered = hooks(&[
+            hook(HookEvent::PreToolUse, None, None),
+            hook(
+                HookEvent::PostToolUse,
+                Some("Edit|Write"),
+                Some(OnFailure::Continue),
+            ),
+            hook(HookEvent::Stop, None, Some(OnFailure::Block)),
+            hook(HookEvent::PostToolUse, Some("Bash"), None),
+        ]);
+        assert_eq!(
+            registered,
+            json!({
+                "PreToolUse": [{"hookCallbackIds": ["draftmux_hook_0"], "timeout": 5}],
+                "PostToolUse": [
+                    {"hookCallbackIds": ["draftmux_hook_1"], "matcher": "Edit|Write",
+                     "timeout": 5, "onFailure": "continue"},
+                    {"hookCallbackIds": ["draftmux_hook_3"], "matcher": "Bash", "timeout": 5},
+                ],
+                "Stop": [{"hookCallbackIds": ["draftmux_hook_2"], "timeout": 5,
+                          "onFailure": "block"}],
+            })
+        );
+        // Draftmux's own hook, as sent before hooks took events.
+        let draft = hooks(&[Hook {
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            timeout: Some(30),
+            on_failure: None,
+        }]);
+        assert_eq!(
+            draft.to_string(),
+            r#"{"PreToolUse":[{"hookCallbackIds":["draftmux_hook_0"],"timeout":30}]}"#
+        );
+    }
+
+    #[test]
+    fn hook_answers() {
+        assert_eq!(
+            hook_context(HookEvent::PostToolUse, "Scene error at t=1"),
+            json!({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                "additionalContext": "Scene error at t=1"}})
+        );
+        assert_eq!(
+            hook_block("Fix it"),
+            json!({"decision": "block", "reason": "Fix it"})
+        );
+    }
+
+    #[test]
+    fn user_messages_carry_text_and_images_in_order() {
+        let line = |context: &[String], content: &[Content]| -> Value {
+            serde_json::from_str(&user_message(context, content)).unwrap()
+        };
+        let text = Content::text("hi");
+        assert_eq!(line(&[], &text)["message"]["content"], json!("hi"));
+        assert_eq!(
+            line(&["<ctx>".into()], &text)["message"]["content"],
+            json!([{"type": "text", "text": "<ctx>"}, {"type": "text", "text": "hi"}])
+        );
+        let image = Content::Image(draftmux_agent::Image {
+            media_type: "image/png".into(),
+            data: "iVBOR".into(),
+        });
+        let content = [
+            Content::Text("look".into()),
+            image,
+            Content::Text("and".into()),
+        ];
+        assert_eq!(
+            line(&[], &content)["message"]["content"],
+            json!([
+                {"type": "text", "text": "look"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    "data": "iVBOR"}},
+                {"type": "text", "text": "and"},
+            ])
+        );
     }
 
     #[test]

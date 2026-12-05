@@ -243,7 +243,7 @@ fn sync_closed(text: &str, review: &mut ReviewState) -> usize {
 #[ignore = "manual CPU benchmark"]
 fn review_typing() {
     let target = draftmux_storage::Target::Github;
-    let palette = crate::theme::Palette::light();
+    let palette = draftmux_ui::theme::Palette::light();
     let mut rows = Vec::new();
     for (size_name, size) in [
         ("1K", 1_000),
@@ -300,7 +300,7 @@ fn review_typing() {
                         hovered: None,
                         kept: vec![false; compared.comparison.hunks.len()],
                         colors: crate::markup_view::RedlineColors::new(&palette),
-                        handlers: Rc::new(crate::inline_text::MarkHandlers {
+                        handlers: Rc::new(draftmux_ui::inline_text::MarkHandlers {
                             click: Rc::new(|_, _, _| {}),
                             hover: Rc::new(|_, _| {}),
                             placed: Rc::new(|_, _| {}),

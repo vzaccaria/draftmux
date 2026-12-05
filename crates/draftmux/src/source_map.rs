@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use similar::{Algorithm, DiffOp, TextDiff};
 
-use crate::selectable::{Key, Pos};
+use draftmux_ui::selectable::{Key, Pos};
 
 /// How long the diff may run before it settles for a coarser alignment.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(100);

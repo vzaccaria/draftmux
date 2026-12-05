@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 use futures::channel::{mpsc, oneshot};
 use serde_json::{Value, json};
 
-use draftmux_agent::History;
+use draftmux_agent::{Content, History};
 
 use crate::connection::{Closed, Connection, EXIT_BOUND, Exit, Message, Ticket};
-use crate::launch::{LaunchSpec, Session, Tool, home};
+use crate::launch::{HookEvent, LaunchSpec, OnFailure, Session, Tool, home};
+use crate::mcp;
 use crate::protocol::{self, Init};
 use crate::session::{self, DraftSession, Missing, Start};
 
@@ -45,11 +46,12 @@ pub enum AgentEvent {
     /// claude asks whether a tool may run. Unanswered requests are denied
     /// when dropped.
     Permission(PermissionRequest),
-    /// A registered `PreToolUse` hook was called. Unanswered calls are
-    /// denied when dropped.
+    /// A registered hook was called. Dropping an unanswered `PreToolUse`
+    /// call denies the tool; other unanswered calls make no decision.
     Hook(HookRequest),
     /// claude withdrew the permission or hook request with this id, for
-    /// example on an interrupt. An answer to it isn't sent.
+    /// example on an interrupt. An answer to it isn't sent. MCP requests
+    /// it withdraws aren't reported.
     CallbackCancelled { request_id: String },
     /// The run is over: claude reported `idle`. `aborted` says whether it
     /// was interrupted; `error` is what its failed `result` reported, such
@@ -63,7 +65,7 @@ pub enum AgentEvent {
     /// next request starts a new process.
     Crashed {
         error: String,
-        failed_prompt: Option<String>,
+        failed_prompt: Option<Vec<Content>>,
     },
     /// A [`Session::Draft`]'s transcript is now at this path: in Claude's
     /// storage after the session's first run, then in the draft once
@@ -219,7 +221,7 @@ enum Waiter {
 
 /// A prompt the app sent, until the run it started settles.
 struct Turn {
-    text: String,
+    content: Vec<Content>,
     /// Answers [`Agent::prompt`] while the prompt waits for `initialize`;
     /// `None` once it was written.
     held: Option<oneshot::Sender<Result<(), Error>>>,
@@ -251,6 +253,8 @@ struct Outcome {
 struct Callback {
     ticket: Arc<Ticket>,
     answered: bool,
+    /// A permission or hook request, whose withdrawal is reported.
+    reported: bool,
 }
 
 impl Live {
@@ -408,15 +412,24 @@ impl Agent {
     /// as events. Claude doesn't acknowledge prompts, so a missing login
     /// only shows in [`AgentEvent::RunSettled`].
     pub fn prompt(&self, text: String) -> impl Future<Output = Result<(), Error>> + Send + use<> {
-        self.prompt_with(text, None)
+        self.prompt_with(Content::text(text), None)
     }
 
-    /// Like [`Agent::prompt`], with text blocks from `context` ahead of
-    /// `text` in the user message. Crash reports and the conversation's
-    /// retry offer `text` alone.
+    /// Like [`Agent::prompt`] for a message of text and images, sent as
+    /// content blocks in order.
+    pub fn prompt_content(
+        &self,
+        content: Vec<Content>,
+    ) -> impl Future<Output = Result<(), Error>> + Send + use<> {
+        self.prompt_with(content, None)
+    }
+
+    /// Like [`Agent::prompt_content`], with text blocks from `context`
+    /// ahead of `content` in the user message. Crash reports and the
+    /// conversation's retry offer `content` alone.
     pub(crate) fn prompt_with(
         &self,
-        text: String,
+        content: Vec<Content>,
         context: Option<PromptContext>,
     ) -> impl Future<Output = Result<(), Error>> + Send + use<> {
         let held = (|| {
@@ -426,12 +439,12 @@ impl Agent {
                 return Err(Error::Busy);
             }
             if live.initialized {
-                self.shared.write_prompt(live, text, context)?;
+                self.shared.write_prompt(live, content, context)?;
                 Ok(None)
             } else {
                 let (tx, rx) = oneshot::channel();
                 live.turn = Some(Turn {
-                    text,
+                    content,
                     held: Some(tx),
                     context,
                 });
@@ -743,14 +756,14 @@ impl Shared {
     fn write_prompt(
         &self,
         live: &mut Live,
-        text: String,
+        content: Vec<Content>,
         context: Option<PromptContext>,
     ) -> Result<(), Error> {
         let blocks = context.map_or_else(Vec::new, |context| context(!live.prompted));
-        live.send(protocol::user_message(&blocks, &text))?;
+        live.send(protocol::user_message(&blocks, &content))?;
         live.prompted = true;
         live.turn = Some(Turn {
-            text,
+            content,
             held: None,
             context: None,
         });
@@ -864,7 +877,7 @@ fn on_message(shared: &Weak<Shared>, generation: u64, message: Message) {
     match message {
         Message::Line(_) if live.failed.is_some() => {}
         Message::Line(frame) => match on_frame(&shared, live, chosen, frame) {
-            Ok(event) => callback = event,
+            Ok(deferred) => callback = deferred,
             Err(()) => {
                 // initialize was rejected.
                 shared.stop(&mut inner);
@@ -894,7 +907,7 @@ fn on_message(shared: &Weak<Shared>, generation: u64, message: Message) {
             }
             shared.emit(AgentEvent::Crashed {
                 error,
-                failed_prompt: live.turn.map(|turn| turn.text),
+                failed_prompt: live.turn.map(|turn| turn.content),
             });
             shared.adopt_on_exit();
             shared.changed.notify_all();
@@ -903,11 +916,37 @@ fn on_message(shared: &Weak<Shared>, generation: u64, message: Message) {
     }
     shared.settled(&mut inner);
     drop(inner);
-    if let Some(event) = callback {
+    match callback {
         // Sent unlocked: if the receiver is gone, dropping the event
         // answers the callback, which takes the lock.
-        let _ = shared.events.unbounded_send(event);
+        Some(Deferred::Event(event)) => {
+            let _ = shared.events.unbounded_send(event);
+        }
+        // A host may take its time, so it gets a thread; the reader goes
+        // on meanwhile. A thread that can't start drops the responder,
+        // which answers with an error.
+        Some(Deferred::Mcp(mut responder, job)) => {
+            let spawned = thread::Builder::new()
+                .name("claude-mcp".into())
+                .spawn(move || {
+                    let response = job.run();
+                    responder.answer(response);
+                });
+            if let Err(err) = spawned {
+                eprintln!("claude-rpc: couldn't start the MCP request: {err}");
+            }
+        }
+        None => {}
     }
+}
+
+/// What a frame leaves to do once the agent's lock is released.
+enum Deferred {
+    /// A callback for the app.
+    Event(AgentEvent),
+    /// An MCP request for a [`ToolHost`](crate::ToolHost), answered by the
+    /// responder.
+    Mcp(Responder, mcp::Job),
 }
 
 /// Fails everything in flight and ends the process; its exit is reported
@@ -926,14 +965,14 @@ fn fail(live: &mut Live, reason: String, kill: bool) {
     }
 }
 
-/// Handles one stdout frame. Returns a callback event to send once the lock
+/// Handles one stdout frame. Returns a callback to deliver once the lock
 /// is released, or `Err` when `initialize` failed and claude should stop.
 fn on_frame(
     shared: &Arc<Shared>,
     live: &mut Live,
     chosen: &mut Chosen,
     frame: Value,
-) -> Result<Option<AgentEvent>, ()> {
+) -> Result<Option<Deferred>, ()> {
     // Answers that were written no longer need tracking.
     live.callbacks
         .retain(|_, callback| !callback.answered || callback.ticket.queued());
@@ -944,9 +983,11 @@ fn on_frame(
             let id = frame["request_id"].as_str().unwrap_or_default();
             if let Some(callback) = live.callbacks.remove(id) {
                 callback.ticket.cancel();
-                shared.emit(AgentEvent::CallbackCancelled {
-                    request_id: id.to_string(),
-                });
+                if callback.reported {
+                    shared.emit(AgentEvent::CallbackCancelled {
+                        request_id: id.to_string(),
+                    });
+                }
             }
         }
         Some("system") if frame["subtype"] == "session_state_changed" => {
@@ -988,7 +1029,7 @@ fn on_response(
     live: &mut Live,
     chosen: &mut Chosen,
     response: &Value,
-) -> Result<Option<AgentEvent>, ()> {
+) -> Result<Option<Deferred>, ()> {
     let id = response["request_id"].as_str().unwrap_or_default();
     let Some(pending) = live.pending.remove(id) else {
         eprintln!("claude-rpc: ignoring a late or unknown control response `{id}`");
@@ -1030,11 +1071,22 @@ fn on_response(
                     live.fail_held(err);
                     return Err(());
                 }
+                let blocks = |hook: &crate::Hook| hook.on_failure == Some(OnFailure::Block);
+                if shared.spec.hooks.iter().any(blocks) && !init.hook_on_failure_supported {
+                    let err = Error::Rejected(
+                        "claude doesn't honor onFailure on hooks, so a failing hook set to \
+                         block wouldn't; this version of Claude Code may be unsupported"
+                            .into(),
+                    );
+                    eprintln!("claude-rpc: initialize failed: {err}");
+                    live.fail_held(err);
+                    return Err(());
+                }
                 live.initialized = true;
                 shared.emit(AgentEvent::Ready(init));
                 if let Some(turn) = live.turn.take() {
                     let tx = turn.held.expect("only a held turn precedes initialize");
-                    let _ = tx.send(shared.write_prompt(live, turn.text, turn.context));
+                    let _ = tx.send(shared.write_prompt(live, turn.content, turn.context));
                 }
             }
             Err(err) => {
@@ -1047,9 +1099,9 @@ fn on_response(
     Ok(None)
 }
 
-/// Registers a permission or hook request and returns its event, or
-/// answers a request that can't be handled.
-fn on_request(shared: &Arc<Shared>, live: &mut Live, frame: Value) -> Option<AgentEvent> {
+/// Registers a permission, hook or MCP request and returns what delivers
+/// it, or answers a request that can be answered now.
+fn on_request(shared: &Arc<Shared>, live: &mut Live, frame: Value) -> Option<Deferred> {
     let Some(id) = frame["request_id"].as_str().map(str::to_owned) else {
         eprintln!("claude-rpc: ignoring a control request without an id");
         return None;
@@ -1063,6 +1115,7 @@ fn on_request(shared: &Arc<Shared>, live: &mut Live, frame: Value) -> Option<Age
             (0..shared.spec.hooks.len()).find(|&i| protocol::hook_id(i) == callback_id)
         })
         .flatten();
+    let mut job = None;
     let reply = match subtype {
         "can_use_tool" => None,
         // An error response would let the tool run.
@@ -1071,6 +1124,16 @@ fn on_request(shared: &Arc<Shared>, live: &mut Live, frame: Value) -> Option<Age
             protocol::hook_deny("Draftmux has no hook with this id"),
         )),
         "hook_callback" => None,
+        "mcp_message" if !shared.spec.mcp_servers.is_empty() => {
+            let server = request["server_name"].as_str().unwrap_or_default();
+            match mcp::answer(&shared.spec.mcp_servers, server, &request["message"]) {
+                mcp::Answer::Now(response) => Some(protocol::control_success(&id, response)),
+                mcp::Answer::Later(later) => {
+                    job = Some(later);
+                    None
+                }
+            }
+        }
         _ => Some(protocol::control_error(
             &id,
             &format!("Unsupported control request subtype: {subtype}"),
@@ -1088,6 +1151,7 @@ fn on_request(shared: &Arc<Shared>, live: &mut Live, frame: Value) -> Option<Age
         Callback {
             ticket,
             answered: false,
+            reported: job.is_none(),
         },
     );
     let responder = |fallback| Responder {
@@ -1096,7 +1160,10 @@ fn on_request(shared: &Arc<Shared>, live: &mut Live, frame: Value) -> Option<Age
         request_id: id.clone(),
         fallback: Some(fallback),
     };
-    Some(match hook {
+    if let Some(job) = job {
+        return Some(Deferred::Mcp(responder(job.fallback()), job));
+    }
+    Some(Deferred::Event(match hook {
         None => AgentEvent::Permission(PermissionRequest {
             tool_name: text("tool_name").unwrap_or_default(),
             input: request["input"].clone(),
@@ -1105,13 +1172,21 @@ fn on_request(shared: &Arc<Shared>, live: &mut Live, frame: Value) -> Option<Age
                 "Draftmux didn't answer the permission request",
             )),
         }),
-        Some(hook) => AgentEvent::Hook(HookRequest {
-            hook,
-            input: request["input"].clone(),
-            tool_use_id: text("tool_use_id"),
-            responder: responder(protocol::hook_deny("Draftmux didn't answer the hook")),
-        }),
-    })
+        Some(hook) => {
+            let event = shared.spec.hooks[hook].event;
+            let input = &request["input"];
+            AgentEvent::Hook(HookRequest {
+                hook,
+                event: HookInput::parse(event, input),
+                input: input.clone(),
+                tool_use_id: text("tool_use_id"),
+                responder: responder(match event {
+                    HookEvent::PreToolUse => protocol::hook_deny("Draftmux didn't answer the hook"),
+                    HookEvent::PostToolUse | HookEvent::Stop => protocol::hook_continue(),
+                }),
+            })
+        }
+    }))
 }
 
 /// Answers one callback of one process, at most once; an unanswered one is
@@ -1204,14 +1279,68 @@ impl PermissionRequest {
     }
 }
 
-/// A call of [`LaunchSpec::hooks`]`[hook]`, with the hook input (tool name
-/// and input among it). Dropping the call denies the tool.
+/// A call of [`LaunchSpec::hooks`]`[hook]`. Dropping an unanswered
+/// `PreToolUse` call denies the tool; other calls make no decision.
 #[derive(Debug)]
 pub struct HookRequest {
     pub hook: usize,
+    /// The parts of the input the hook's event defines.
+    pub event: HookInput,
+    /// The whole hook input, as claude sent it.
     pub input: Value,
     pub tool_use_id: Option<String>,
     responder: Responder,
+}
+
+/// What a hook was called for, by its [`HookEvent`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookInput {
+    PreToolUse {
+        tool_name: String,
+        tool_input: Value,
+    },
+    /// A tool call succeeded with `tool_response`, the tool's own result
+    /// (for Bash, its `stdout` and `stderr`).
+    PostToolUse {
+        tool_name: String,
+        tool_input: Value,
+        tool_response: Value,
+    },
+    /// The model is about to end the run. `stop_hook_active` says the run
+    /// already continued for a Stop hook; blocking again risks a loop.
+    Stop {
+        stop_hook_active: bool,
+        last_assistant_message: Option<String>,
+    },
+}
+
+impl HookInput {
+    fn parse(event: HookEvent, input: &Value) -> Self {
+        let tool_name = || input["tool_name"].as_str().unwrap_or_default().to_owned();
+        match event {
+            HookEvent::PreToolUse => HookInput::PreToolUse {
+                tool_name: tool_name(),
+                tool_input: input["tool_input"].clone(),
+            },
+            HookEvent::PostToolUse => HookInput::PostToolUse {
+                tool_name: tool_name(),
+                tool_input: input["tool_input"].clone(),
+                tool_response: input["tool_response"].clone(),
+            },
+            HookEvent::Stop => HookInput::Stop {
+                stop_hook_active: input["stop_hook_active"] == true,
+                last_assistant_message: input["last_assistant_message"].as_str().map(str::to_owned),
+            },
+        }
+    }
+
+    fn event(&self) -> HookEvent {
+        match self {
+            HookInput::PreToolUse { .. } => HookEvent::PreToolUse,
+            HookInput::PostToolUse { .. } => HookEvent::PostToolUse,
+            HookInput::Stop { .. } => HookEvent::Stop,
+        }
+    }
 }
 
 impl HookRequest {
@@ -1219,13 +1348,29 @@ impl HookRequest {
         &self.responder.request_id
     }
 
-    /// No objection: the call goes on to the usual permission checks.
+    /// No decision: a tool call goes on to the usual permission checks,
+    /// and a run stops. Returns whether the answer was queued: not when
+    /// claude withdrew the call or the process ended.
     pub fn proceed(mut self) -> bool {
         self.responder.answer(protocol::hook_continue())
     }
 
-    /// Blocks the tool call.
+    /// Blocks a `PreToolUse` call's tool, showing the model `reason`.
     pub fn deny(mut self, reason: &str) -> bool {
         self.responder.answer(protocol::hook_deny(reason))
+    }
+
+    /// Gives the model `context` with a `PreToolUse` or `PostToolUse`
+    /// call's tool result (`additionalContext`).
+    pub fn add_context(mut self, context: &str) -> bool {
+        let event = self.event.event();
+        self.responder
+            .answer(protocol::hook_context(event, context))
+    }
+
+    /// For `Stop`, continues the run with `reason` given to the model as a
+    /// user message; for `PostToolUse`, shows the model `reason`.
+    pub fn block(mut self, reason: &str) -> bool {
+        self.responder.answer(protocol::hook_block(reason))
     }
 }

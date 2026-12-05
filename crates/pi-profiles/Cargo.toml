@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
+draftmux-agent = { path = "../agent" }
 draftmux-process = { path = "../process" }
 draftmux-storage = { path = "../storage" }
 serde = { version = "1.0.229", features = ["derive"] }

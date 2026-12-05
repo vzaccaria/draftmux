@@ -2,8 +2,12 @@
 //! everything it started can be ended together: a process group on Unix, a
 //! job object on Windows.
 
+mod tool;
+
 use std::io;
 use std::process::{Child, Command};
+
+pub use tool::{Lines, Spawned, run, run_streaming};
 
 /// The group of a process started with [`spawn`]. Clones name the same group.
 /// Dropping it leaves the processes running.

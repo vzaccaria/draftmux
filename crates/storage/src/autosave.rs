@@ -171,22 +171,25 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
         let draft = store
-            .create(NewDraft {
-                target: Target::Slack,
-                title: String::new(),
-                source: Some(Source {
-                    kind: SourceKind::Claude,
-                    path: "/tmp/s.jsonl".into(),
-                }),
-                cwd: "/tmp".into(),
-                backend: crate::Backend::pi("/tmp/.pi/agent"),
-                note: None,
-                summary: None,
-                settings: Default::default(),
-                text: String::new(),
-                file: None,
-                on_send: None,
-            })
+            .create(
+                NewDraft {
+                    target: Target::Slack,
+                    title: String::new(),
+                    source: Some(Source {
+                        kind: SourceKind::Claude,
+                        path: "/tmp/s.jsonl".into(),
+                        session_id: None,
+                    }),
+                    cwd: "/tmp".into(),
+                    note: None,
+                    summary: None,
+                    settings: Default::default(),
+                    text: String::new(),
+                    file: None,
+                    on_send: None,
+                },
+                crate::Backend::pi("/tmp/.pi/agent"),
+            )
             .unwrap();
         let autosave = Autosave::new(store.clone(), draft.id, String::new(), DELAY);
         (root, store, autosave)

@@ -12,13 +12,18 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 claude-convert = { path = "../claude-convert" }
 clap = { version = "4.6.7", features = ["derive"] }
 draftmux-agent = { path = "../agent" }
+draftmux-chat-ui = { path = "../chat-ui" }
+draftmux-acp-rpc = { path = "../acp-rpc" }
 draftmux-claude-rpc = { path = "../claude-rpc" }
 draftmux-core = { path = "../core" }
+draftmux-markup-view = { path = "../markup-view" }
+draftmux-opencode-rpc = { path = "../opencode-rpc" }
 draftmux-pi-profiles = { path = "../pi-profiles" }
 draftmux-pi-rpc = { path = "../pi-rpc" }
 draftmux-process = { path = "../process" }
 draftmux-settings = { path = "../settings" }
 draftmux-storage = { path = "../storage" }
+draftmux-ui = { path = "../ui" }
 dunce = "1.0.5"
 editor = { path = "../editor" }
 futures = "0.3"
@@ -42,38 +47,32 @@ ignored = ["comrak", "embed-resource"]
 embed-resource = "3.0.12"
 
 [dev-dependencies]
+draftmux-markup-view = { path = "../markup-view", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 comrak = { version = "0.59", default-features = false }
 
 [features]
 # `draftmux capture`: renders fixture drafts to PNGs.
-capture = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
+capture = ["dep:image", "draftmux-markup-view/test-support", "gpui/test-support", "gpui_platform/test-support"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { workspace = true, features = ["font-kit"] }
-block2 = "0.6.2"
 objc2 = "0.6.5"
 raw-window-handle = "0.6.2"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
-    "NSAppearance",
     "NSApplication",
     "NSPasteboard",
     "NSResponder",
-    "NSWorkspace",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
-    "block2",
-    "NSArray",
     "NSBundle",
     "NSData",
     "NSGeometry",
-    "NSNotification",
-    "NSOperation",
     "NSString",
 ] }
 

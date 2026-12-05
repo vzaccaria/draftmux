@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use draftmux_pi_profiles::{AddedProfiles, Profile, detect, detect_omp};
-use draftmux_settings::{Handoff, tilde_path};
+use draftmux_settings::{DraftBackend, Handoff, tilde_path};
 
 /// The instructions the agent follows, printed by `draftmux skill`.
 const BODY: &str = include_str!("skill.md");
@@ -32,8 +32,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// Install the skill for Claude Code, pi and omp. Never replaces an
-    /// existing skill it didn't install.
+    /// Install the skill for Claude Code, pi, omp, opencode 2 and Google
+    /// Antigravity. Never replaces an existing skill it didn't install.
     Install,
 }
 
@@ -41,31 +41,51 @@ enum Command {
 pub fn main(args: Args) -> Result<u8> {
     match args.command {
         None => {
-            let handoff = handoff_here();
-            crate::write_output(&mut io::stdout().lock(), body(handoff).as_bytes()).map(|()| 0)
+            let (handoff, backend) = handoff_here();
+            // agy's shell sets it, and the agent runs `draftmux skill` there.
+            let from_agy =
+                std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|id| !id.is_empty());
+            let body = body(handoff, backend, from_agy);
+            crate::write_output(&mut io::stdout().lock(), body.as_bytes()).map(|()| 0)
         }
         Some(Command::Install) => install_main(),
     }
 }
 
-/// The hand-off Draftmux's settings give the current directory, which is
-/// the handing-off session's: the agent runs `draftmux skill` from it.
-fn handoff_here() -> Handoff {
+/// The hand-off and backend Draftmux's settings give the current
+/// directory, which is the handing-off session's: the agent runs `draftmux
+/// skill` from it.
+fn handoff_here() -> (Handoff, DraftBackend) {
     let settings = crate::open::load_settings();
     match (std::env::current_dir(), std::env::home_dir()) {
-        (Ok(cwd), Some(home)) => settings.resolve(&cwd, &home).handoff.value,
-        _ => Handoff::FullHistory,
+        (Ok(cwd), Some(home)) => {
+            let resolved = settings.resolve(&cwd, &home);
+            (resolved.handoff.value, resolved.backend.value)
+        }
+        _ => (Handoff::FullHistory, DraftBackend::SameAsSource),
     }
 }
 
 /// The instructions, saying which hand-off `handoff` makes the default.
-fn body(handoff: Handoff) -> String {
-    let default = match handoff {
-        Handoff::FullHistory => {
+/// Drafts on Antigravity (`backend`), and drafts handed off from an
+/// Antigravity session (`from_agy`), always start from a summary.
+fn body(handoff: Handoff, backend: DraftBackend, from_agy: bool) -> String {
+    let default = match (handoff, backend) {
+        _ if from_agy => {
+            "This is a Google Antigravity session, which Draftmux can't read: always follow \
+             \"Summary hand-off\" below."
+        }
+        (_, DraftBackend::Agy) => {
+            "Draftmux's settings run drafts from this directory on Google Antigravity, which \
+             starts from a summary: always follow \"Summary hand-off\" below. To hand off the \
+             full conversation instead, the draft must run on another agent: pass `--backend \
+             pi`, or `--backend claude` from Claude Code."
+        }
+        (Handoff::FullHistory, _) => {
             "Draftmux's agent continues this conversation with its full history. When the \
              user asks to hand off a summary instead, follow \"Summary hand-off\" below."
         }
-        Handoff::Summary => {
+        (Handoff::Summary, _) => {
             "Draftmux's settings hand off drafts from this directory with a summary: follow \
              \"Summary hand-off\" below. Leave out `--summary` only when the user asks to \
              hand off the full conversation."
@@ -87,18 +107,24 @@ fn install_main() -> Result<u8> {
     let profiles = detect(&home, &added);
     let omp = !detect_omp(&home).is_empty();
     let claude = claude.is_dir().then_some(claude);
-    if claude.is_none() && profiles.is_empty() && !omp {
+    let opencode = opencode_dirs(&home);
+    let agy = agy_skills(&home);
+    if claude.is_none() && profiles.is_empty() && !omp && opencode.is_none() && agy.is_none() {
         anyhow::bail!(
-            "found no Claude Code (~/.claude), pi (~/.pi/agent) or omp (~/.omp) config to install into"
+            "found no Claude Code (~/.claude), pi (~/.pi/agent), omp (~/.omp), opencode \
+             (~/.config/opencode) or Antigravity (~/.gemini) config to install into"
         );
     }
 
-    let entries = install(
+    let agents_skills = home.join(".agents").join("skills");
+    let mut entries = install(
         claude.as_deref(),
         &profiles,
-        &home.join(".agents").join("skills"),
+        &agents_skills,
         omp,
+        opencode.as_ref(),
     );
+    entries.extend(agy.map(|skills| install_agy(&skills, &agents_skills)));
     let mut failed = false;
     for Entry {
         agent,
@@ -117,7 +143,7 @@ fn install_main() -> Result<u8> {
             Outcome::AgentsSkill => {
                 println!("skipped {agent}: every pi profile already loads {path}")
             }
-            Outcome::Loads => println!("{agent} already loads the draftmux skill from {path}"),
+            Outcome::Reads => println!("{agent} reads the draftmux skill at {path}"),
             Outcome::Failed(err) => {
                 failed = true;
                 eprintln!("draftmux: installing for {agent} at {path}: {err:#}");
@@ -144,8 +170,9 @@ enum Outcome {
     Taken,
     /// pi skipped because `~/.agents/skills/draftmux` exists.
     AgentsSkill,
-    /// omp skipped because it already reads the skill at the path.
-    Loads,
+    /// omp, opencode or Antigravity skipped because it reads the skill at
+    /// the path already.
+    Reads,
     Failed(anyhow::Error),
 }
 
@@ -156,8 +183,68 @@ enum Want<'a> {
     Link(&'a Path),
 }
 
+/// Where opencode 2 looks for skills of its own and Claude Code's.
+struct OpencodeDirs {
+    /// Its global config dir, whose `skills/` it reads.
+    config: PathBuf,
+    /// `~/.claude/skills`, which it reads unless told not to. Always in the
+    /// home directory, whatever `CLAUDE_CONFIG_DIR` says.
+    claude_skills: Option<PathBuf>,
+}
+
+/// opencode 2's skill directories, when its config dir exists: opencode
+/// creates it on first run.
+fn opencode_dirs(home: &Path) -> Option<OpencodeDirs> {
+    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let config = var("OPENCODE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("opencode")
+        });
+    let claude = var("OPENCODE_DISABLE_CLAUDE_CODE").is_none()
+        && var("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS").is_none();
+    config.is_dir().then(|| OpencodeDirs {
+        config,
+        claude_skills: claude.then(|| home.join(".claude").join("skills")),
+    })
+}
+
+/// Where Google Antigravity's `agy` looks for global skills of its own, when
+/// its config dir `~/.gemini` exists.
+fn agy_skills(home: &Path) -> Option<PathBuf> {
+    let gemini = home.join(".gemini");
+    gemini
+        .is_dir()
+        .then(|| gemini.join("config").join("skills"))
+}
+
+/// Installs the stub into agy's `skills` dir, unless agy reads the skill
+/// from `agents_skills` (`~/.agents/skills`) already. agy skips a skill
+/// without `name` in its frontmatter, which the stub has.
+fn install_agy(skills: &Path, agents_skills: &Path) -> Entry {
+    let agents_skill = agents_skills.join(NAME);
+    if is_skill(&agents_skill) {
+        return Entry {
+            agent: "Antigravity".into(),
+            path: agents_skill,
+            outcome: Outcome::Reads,
+        };
+    }
+    let path = skills.join(NAME);
+    Entry {
+        agent: "Antigravity".into(),
+        outcome: place(&path, Want::Stub),
+        path,
+    }
+}
+
 /// Installs the stub into `claude` (Claude Code's config dir, if it exists),
-/// each pi profile and, when `omp` is installed, for omp.
+/// each pi profile, for `omp` when it is installed, and for `opencode` into
+/// its config dir unless it reads the skill from Claude Code's or
+/// `~/.agents`.
 ///
 /// pi skips a skill whose real path it has already loaded, but warns about
 /// two different files with the same name. So every path install creates
@@ -166,11 +253,49 @@ enum Want<'a> {
 /// Claude Code's skill when there is one. pi reads `agents_skills`
 /// (`~/.agents/skills`) in every profile, so a `draftmux` skill there already
 /// covers pi, and Claude Code links to it instead of getting its own copy.
+/// opencode reads both `~/.claude/skills` and `~/.agents/skills`, and lists
+/// a skill found in two of its directories twice, so it gets a skill of its
+/// own, linked to Claude Code's when there is one, only when neither has it.
 ///
 /// omp reads both `~/.claude/skills` and `~/.agents/skills` in every
 /// profile, so Claude Code's skill already covers it. Without Claude Code,
 /// omp gets the stub in `agents_skills`, which then covers pi too.
 fn install(
+    claude: Option<&Path>,
+    profiles: &[Profile],
+    agents_skills: &Path,
+    omp: bool,
+    opencode: Option<&OpencodeDirs>,
+) -> Vec<Entry> {
+    let mut entries = install_claude_and_pi(claude, profiles, agents_skills, omp);
+    let Some(opencode) = opencode else {
+        return entries;
+    };
+    let agents_skill = agents_skills.join(NAME);
+    let read = (opencode.claude_skills.iter().map(|dir| dir.join(NAME)))
+        .chain([agents_skill])
+        .find(|path| is_skill(path));
+    entries.push(match read {
+        Some(path) => Entry {
+            agent: "opencode".into(),
+            path,
+            outcome: Outcome::Reads,
+        },
+        None => {
+            let path = opencode.config.join("skills").join(NAME);
+            let claude_skill = claude.map(|dir| dir.join("skills").join(NAME));
+            let link = claude_skill.as_deref().filter(|path| is_skill(path));
+            Entry {
+                agent: "opencode".into(),
+                outcome: place(&path, link.map_or(Want::Stub, Want::Link)),
+                path,
+            }
+        }
+    });
+    entries
+}
+
+fn install_claude_and_pi(
     claude: Option<&Path>,
     profiles: &[Profile],
     agents_skills: &Path,
@@ -203,7 +328,7 @@ fn install(
             entries.push(Entry {
                 agent: "omp".into(),
                 path: path.clone(),
-                outcome: Outcome::Loads,
+                outcome: Outcome::Reads,
             });
         }
     }
@@ -344,10 +469,12 @@ mod tests {
 
     #[test]
     fn the_setting_picks_the_default_hand_off() {
-        use draftmux_settings::Handoff;
-        let full = super::body(Handoff::FullHistory);
-        let summary = super::body(Handoff::Summary);
-        for body in [&full, &summary] {
+        use draftmux_settings::{DraftBackend, Handoff};
+        let full = super::body(Handoff::FullHistory, DraftBackend::SameAsSource, false);
+        let summary = super::body(Handoff::Summary, DraftBackend::Pi, false);
+        let agy = super::body(Handoff::FullHistory, DraftBackend::Agy, false);
+        let from_agy = super::body(Handoff::FullHistory, DraftBackend::SameAsSource, true);
+        for body in [&full, &summary, &agy, &from_agy] {
             assert!(!body.contains(super::HANDOFF));
             assert!(body.contains("--summary <<'DRAFTMUX_SUMMARY'"));
             assert!(body.contains("wordings the user rejected"));
@@ -355,6 +482,10 @@ mod tests {
         assert!(full.contains("continues this conversation with its full history"));
         assert!(summary.contains("hand off drafts from this directory with a summary"));
         assert!(!full.contains("from this directory with a summary"));
+        assert!(agy.contains("always follow \"Summary hand-off\""));
+        assert!(full.contains("--backend agy"));
+        assert!(from_agy.contains("This is a Google Antigravity session"));
+        assert!(!from_agy.contains("continues this conversation with its full history"));
     }
 
     use super::*;
@@ -395,7 +526,7 @@ mod tests {
         let profiles = [profile(home, "pi"), profile(home, "pi-work")];
         let agents = home.join(".agents/skills");
 
-        let entries = install(Some(&claude), &profiles, &agents, false);
+        let entries = install(Some(&claude), &profiles, &agents, false, None);
         assert_eq!(
             outcomes(&entries),
             [
@@ -414,7 +545,7 @@ mod tests {
             assert_eq!(fs::read_link(&link).unwrap(), claude_skill);
         }
 
-        let again = install(Some(&claude), &profiles, &agents, false);
+        let again = install(Some(&claude), &profiles, &agents, false, None);
         assert_eq!(
             outcomes(&again),
             [
@@ -429,7 +560,7 @@ mod tests {
     fn pi_alone_gets_its_own_stub() {
         let home = tempfile::tempdir().unwrap();
         let profiles = [profile(home.path(), "pi")];
-        let entries = install(None, &profiles, &home.path().join(".agents/skills"), false);
+        let entries = install(None, &profiles, &home.path().join(".agents/skills"), false, None);
         assert_eq!(outcomes(&entries), ["pi (pi): Installed"]);
         let file = profiles[0].dir.join("skills/draftmux/SKILL.md");
         assert_eq!(fs::read_to_string(file).unwrap(), STUB);
@@ -460,6 +591,7 @@ mod tests {
             &[edited, dangling.clone()],
             &home.join(".agents/skills"),
             false,
+            None,
         );
         assert_eq!(
             outcomes(&entries),
@@ -491,7 +623,7 @@ mod tests {
         fs::write(agents.join("draftmux/SKILL.md"), "mine").unwrap();
         let profiles = [profile(home, "pi")];
 
-        let entries = install(Some(&claude), &profiles, &agents, false);
+        let entries = install(Some(&claude), &profiles, &agents, false, None);
         assert_eq!(
             outcomes(&entries),
             ["Claude Code: Installed", "pi: AgentsSkill"]
@@ -509,11 +641,11 @@ mod tests {
         let home = home.path();
         let profiles = [profile(home, "pi")];
         let agents = home.join(".agents/skills");
-        install(None, &profiles, &agents, false);
+        install(None, &profiles, &agents, false, None);
 
         let claude = home.join(".claude");
         fs::create_dir(&claude).unwrap();
-        let entries = install(Some(&claude), &profiles, &agents, false);
+        let entries = install(Some(&claude), &profiles, &agents, false, None);
         assert_eq!(
             outcomes(&entries),
             ["Claude Code: Installed", "pi (pi): Updated"]
@@ -532,7 +664,7 @@ mod tests {
         fs::create_dir_all(claude.join("skills/draftmux")).unwrap();
         let profiles = [profile(home, "pi")];
 
-        let entries = install(Some(&claude), &profiles, &home.join(".agents/skills"), false);
+        let entries = install(Some(&claude), &profiles, &home.join(".agents/skills"), false, None);
         assert_eq!(
             outcomes(&entries),
             ["Claude Code: Taken", "pi (pi): Installed"]
@@ -568,6 +700,7 @@ mod tests {
             &[copied, extra],
             &home.join(".agents/skills"),
             false,
+            None,
         );
         assert_eq!(
             outcomes(&entries),
@@ -588,6 +721,121 @@ mod tests {
         );
     }
 
+    fn opencode(home: &Path) -> OpencodeDirs {
+        let config = home.join(".config/opencode");
+        fs::create_dir_all(&config).unwrap();
+        OpencodeDirs {
+            config,
+            claude_skills: Some(home.join(".claude/skills")),
+        }
+    }
+
+    #[test]
+    fn opencode_reads_the_claude_code_skill() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let claude = home.join(".claude");
+        fs::create_dir(&claude).unwrap();
+        let opencode = opencode(home);
+
+        let entries = install(
+            Some(&claude),
+            &[],
+            &home.join(".agents/skills"),
+            false,
+            Some(&opencode),
+        );
+        assert_eq!(
+            outcomes(&entries),
+            ["Claude Code: Installed", "opencode: Reads"]
+        );
+        assert_eq!(entries[1].path, claude.join("skills/draftmux"));
+        assert!(fs::symlink_metadata(opencode.config.join("skills")).is_err());
+    }
+
+    #[test]
+    fn opencode_reads_the_agents_skill() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let agents = home.join(".agents/skills");
+        fs::create_dir_all(agents.join("draftmux")).unwrap();
+        fs::write(agents.join("draftmux/SKILL.md"), "mine").unwrap();
+        let profiles = [profile(home, "pi")];
+
+        let entries = install(None, &profiles, &agents, false, Some(&opencode(home)));
+        assert_eq!(outcomes(&entries), ["pi: AgentsSkill", "opencode: Reads"]);
+        assert_eq!(entries[1].path, agents.join("draftmux"));
+    }
+
+    #[test]
+    fn opencode_gets_a_skill_where_it_reads_none() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        // Claude Code's config elsewhere, which opencode doesn't read.
+        let claude = home.join("claude-config");
+        fs::create_dir(&claude).unwrap();
+        let opencode = opencode(home);
+        let agents = home.join(".agents/skills");
+
+        let entries = install(Some(&claude), &[], &agents, false, Some(&opencode));
+        assert_eq!(
+            outcomes(&entries),
+            ["Claude Code: Installed", "opencode: Installed"]
+        );
+        let skill = opencode.config.join("skills/draftmux");
+        assert_eq!(
+            fs::read_link(&skill).unwrap(),
+            claude.join("skills/draftmux")
+        );
+
+        // Alone, it gets the stub.
+        let home = tempfile::tempdir().unwrap();
+        let opencode = super::OpencodeDirs {
+            claude_skills: None,
+            ..self::opencode(home.path())
+        };
+        let entries = install(None, &[], &agents, false, Some(&opencode));
+        assert_eq!(outcomes(&entries), ["opencode: Installed"]);
+        let file = opencode.config.join("skills/draftmux/SKILL.md");
+        assert_eq!(fs::read_to_string(file).unwrap(), STUB);
+        let again = install(None, &[], &agents, false, Some(&opencode));
+        assert_eq!(outcomes(&again), ["opencode: Present"]);
+    }
+
+    #[test]
+    fn agy_gets_a_stub_unless_it_reads_the_agents_skill() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        assert!(agy_skills(home).is_none());
+        fs::create_dir(home.join(".gemini")).unwrap();
+        let skills = agy_skills(home).unwrap();
+        assert_eq!(skills, home.join(".gemini/config/skills"));
+        let agents = home.join(".agents/skills");
+
+        let entry = install_agy(&skills, &agents);
+        assert_eq!(outcomes(&[entry]), ["Antigravity: Installed"]);
+        let stub = fs::read_to_string(skills.join("draftmux/SKILL.md")).unwrap();
+        assert_eq!(stub, STUB);
+        assert!(stub.starts_with("---\nname: draftmux\n"));
+        let again = install_agy(&skills, &agents);
+        assert_eq!(outcomes(&[again]), ["Antigravity: Present"]);
+
+        // A skill install didn't write is left alone.
+        fs::write(skills.join("draftmux/SKILL.md"), "mine").unwrap();
+        let taken = install_agy(&skills, &agents);
+        assert_eq!(outcomes(&[taken]), ["Antigravity: Taken"]);
+        assert_eq!(
+            fs::read_to_string(skills.join("draftmux/SKILL.md")).unwrap(),
+            "mine"
+        );
+
+        fs::create_dir_all(agents.join("draftmux")).unwrap();
+        fs::write(agents.join("draftmux/SKILL.md"), STUB).unwrap();
+        let reads = install_agy(&home.join("elsewhere"), &agents);
+        assert_eq!(outcomes(&[reads]), ["Antigravity: Reads"]);
+        assert!(!home.join("elsewhere").exists());
+    }
+
     #[test]
     fn omp_alone_gets_the_agents_stub_which_covers_pi() {
         let home = tempfile::tempdir().unwrap();
@@ -595,7 +843,7 @@ mod tests {
         let agents = home.join(".agents/skills");
         let profiles = [profile(home, "pi")];
 
-        let entries = install(None, &profiles, &agents, true);
+        let entries = install(None, &profiles, &agents, true, None);
         assert_eq!(outcomes(&entries), ["omp: Installed", "pi: AgentsSkill"]);
         assert_eq!(
             fs::read_to_string(agents.join("draftmux/SKILL.md")).unwrap(),
@@ -603,20 +851,20 @@ mod tests {
         );
         assert!(fs::symlink_metadata(profiles[0].dir.join("skills/draftmux")).is_err());
 
-        let again = install(None, &[], &agents, true);
+        let again = install(None, &[], &agents, true, None);
         assert_eq!(outcomes(&again), ["omp: Present"]);
     }
 
     #[test]
-    fn omp_loads_the_claude_skill() {
+    fn omp_reads_the_claude_skill() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
         let claude = home.join(".claude");
         fs::create_dir(&claude).unwrap();
         let agents = home.join(".agents/skills");
 
-        let entries = install(Some(&claude), &[], &agents, true);
-        assert_eq!(outcomes(&entries), ["Claude Code: Installed", "omp: Loads"]);
+        let entries = install(Some(&claude), &[], &agents, true, None);
+        assert_eq!(outcomes(&entries), ["Claude Code: Installed", "omp: Reads"]);
         assert!(fs::symlink_metadata(agents.join("draftmux")).is_err());
     }
 }

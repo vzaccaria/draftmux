@@ -1,4 +1,5 @@
-//! App-wide selection actions and their editable name and prompt.
+//! The Selection actions page: how many alternatives actions offer, and the
+//! app-wide actions with their editable name and prompt.
 
 use super::*;
 use draftmux_settings::SelectionAction;
@@ -11,6 +12,46 @@ pub(super) struct ActionEditor {
 }
 
 impl SettingsWindow {
+    pub(super) fn actions_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = &Colors::get(cx);
+        let count = self.settings(cx).alternatives();
+        vec![
+            group_title(c, "Suggestions").into_any_element(),
+            group(
+                c,
+                vec![
+                    row(
+                        label(c, "Alternatives", false),
+                        vec![description(
+                            c,
+                            "How many suggestions each action offers, in every directory",
+                        )],
+                        self.popup(
+                            Field::Alternatives,
+                            count.to_string().into(),
+                            false,
+                            Some(64.),
+                            cx,
+                        ),
+                    )
+                    .into_any_element(),
+                ],
+            )
+            .into_any_element(),
+            note(
+                c,
+                "Selecting text in the editor offers Alternatives and your actions. Each runs \
+                 as a one-off call on a copy of the draft's conversation, on pi, omp or Claude \
+                 Code as the draft does, without tools and leaving no session behind, with the \
+                 draft's selection model. For anything else, ask in the chat: the selection \
+                 is attached to your next message.",
+            )
+            .into_any_element(),
+            group_title(c, "Actions").into_any_element(),
+            group(c, self.action_rows(cx)).into_any_element(),
+        ]
+    }
+
     fn edit_action(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let saved = self.settings(cx).selection_actions();
         let name = theme::editor(instructions_style, cx);

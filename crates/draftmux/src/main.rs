@@ -1,14 +1,12 @@
 mod about_window;
+mod agent_info;
 mod app_settings;
 mod assets;
 mod blank;
-mod block_cache;
-mod bounce;
 #[cfg(feature = "capture")]
 mod capture;
 mod changes;
 mod chat;
-mod chat_model;
 mod chrome;
 #[cfg(target_os = "macos")]
 mod cli_setup;
@@ -16,44 +14,36 @@ mod copy;
 mod diagnostics;
 mod drafts;
 mod edit;
-mod edit_changes;
-mod file_watch;
 mod focus;
-mod fold;
 mod format;
 mod help_window;
 mod here;
-mod inline_text;
 mod ipc;
 mod list;
 mod markup_view;
-mod menu;
-mod model_picker;
 mod open;
+mod opencode;
 #[cfg(test)]
 mod performance;
 // Linux and Windows share one implementation.
 #[cfg_attr(not(target_os = "macos"), path = "platform_linux.rs")]
 mod platform;
-mod process;
 mod profiles;
 mod resources;
 mod restore;
 mod sample;
 mod save;
-mod scrollbar;
-mod selectable;
 mod selection;
 mod selection_popover;
 mod send;
+mod session;
 mod settings_window;
 mod show;
 mod single_window;
 mod skill;
 mod source;
 mod source_map;
-mod theme;
-mod tooltip;
+mod switch;
 mod update;
 
 use std::io::{self, Write};
@@ -62,7 +52,9 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory, Parser, Subcommand};
+use draftmux_chat_ui::model_picker;
 use draftmux_storage::Store;
+use draftmux_ui::{menu, selectable, theme};
 
 use gpui::{
     App, KeyBinding, Menu, MenuItem, SharedString, TitlebarOptions, WindowBackgroundAppearance,

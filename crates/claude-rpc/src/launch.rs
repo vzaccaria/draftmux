@@ -7,6 +7,7 @@ use std::process::Command;
 use serde_json::{Map, Value};
 
 use crate::instructions;
+use crate::mcp::{self, SdkMcpServer};
 use crate::session::{DraftSession, Start};
 
 /// Variables passed through from [`LaunchSpec::env`]. Everything else is
@@ -206,8 +207,13 @@ pub struct LaunchSpec {
     pub session: Option<Session>,
     /// Registered with `initialize`; each call arrives as
     /// [`AgentEvent::Hook`](crate::AgentEvent::Hook). Unlike permission
-    /// prompts, these also run for tools the settings already allow.
-    pub hooks: Vec<PreToolUseHook>,
+    /// prompts, tool hooks also run for tools the settings already allow.
+    pub hooks: Vec<Hook>,
+    /// In-process MCP servers, declared with `--mcp-config` and answered by
+    /// their [`ToolHost`](crate::ToolHost). Their tools go through the
+    /// usual permission checks, as `mcp__<server>__<tool>`
+    /// ([`tool_name`](crate::tool_name)).
+    pub mcp_servers: Vec<SdkMcpServer>,
     /// Ask for tool permission through
     /// [`AgentEvent::Permission`](crate::AgentEvent::Permission)
     /// (`--permission-prompt-tool stdio`).
@@ -273,14 +279,52 @@ pub enum Session {
     Draft(DraftSession),
 }
 
-/// A `PreToolUse` hook for the tools `matcher` matches, such as
-/// `"Edit|Write"`, or for every tool call without one.
+/// A hook claude calls back: for `event`, on the tools `matcher` matches,
+/// such as `"Edit|Write"`, or on every call without one. Stop hooks take no
+/// matcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreToolUseHook {
+pub struct Hook {
+    pub event: HookEvent,
     pub matcher: Option<String>,
-    /// Seconds the CLI waits for the answer. A hook that times out blocks
-    /// the tool call.
+    /// Seconds the CLI waits for the answer. A `PreToolUse` hook that
+    /// times out blocks the tool call.
     pub timeout: Option<u32>,
+    /// What a call that fails or times out counts as (`onFailure`); `None`
+    /// leaves it to claude.
+    pub on_failure: Option<OnFailure>,
+}
+
+/// When a [`Hook`] is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookEvent {
+    /// Before a tool call, which the hook may refuse.
+    PreToolUse,
+    /// After a tool call succeeded, with its result; the hook may add
+    /// context for the model.
+    PostToolUse,
+    /// The model is about to end the run; the hook may make it continue.
+    Stop,
+}
+
+impl HookEvent {
+    /// The event's name in hook configuration and input.
+    pub fn name(self) -> &'static str {
+        match self {
+            HookEvent::PreToolUse => "PreToolUse",
+            HookEvent::PostToolUse => "PostToolUse",
+            HookEvent::Stop => "Stop",
+        }
+    }
+}
+
+/// What a hook call that fails counts as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnFailure {
+    /// No decision.
+    Continue,
+    /// Blocks the action. claude must say it supports this
+    /// (`hook_on_failure_supported`), or the process isn't used.
+    Block,
 }
 
 impl LaunchSpec {
@@ -308,6 +352,11 @@ impl LaunchSpec {
             .arg(join(self.setting_sources.iter().map(|s| s.name())))
             .arg("--tools")
             .arg(join(tools.iter().map(|t| t.name())));
+        if !self.mcp_servers.is_empty() {
+            command
+                .arg("--mcp-config")
+                .arg(mcp::config(&self.mcp_servers));
+        }
         if self.permission_prompt {
             command.args(["--permission-prompt-tool", "stdio"]);
         }
@@ -404,6 +453,7 @@ mod tests {
             setting_sources: vec![],
             session: Some(Session::New("0b5c".into())),
             hooks: vec![],
+            mcp_servers: vec![],
             permission_prompt: true,
             system_prompt: None,
         }
@@ -572,6 +622,42 @@ mod tests {
         assert!(command.get_envs().any(|(k, v)| {
             k == "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" && v == Some("1".as_ref())
         }));
+    }
+
+    #[test]
+    fn sdk_mcp_servers_are_declared_after_the_tools() {
+        struct NoTools;
+        impl crate::ToolHost for NoTools {
+            fn tools(
+                &self,
+            ) -> futures::future::BoxFuture<'static, Result<Vec<crate::ToolSpec>, String>>
+            {
+                Box::pin(async { Ok(vec![]) })
+            }
+            fn call(
+                &self,
+                _: crate::McpCall,
+            ) -> futures::future::BoxFuture<'static, Result<crate::ToolOutput, String>>
+            {
+                Box::pin(async { Err("none".into()) })
+            }
+        }
+        let mut spec = spec();
+        spec.mcp_servers = vec![SdkMcpServer {
+            name: "scenecast".into(),
+            host: std::sync::Arc::new(NoTools),
+        }];
+        let command = spec.command(None, None, &spec.tools, None);
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
+        assert_eq!(args[at - 2..at], ["--tools", "Read,Edit"]);
+        let config: Value = serde_json::from_str(args[at + 1]).unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({"mcpServers": {"scenecast": {"type": "sdk", "name": "scenecast"}}})
+        );
+        // Kept alongside, as checked with Claude Code 2.1.325.
+        assert!(args.contains(&"--strict-mcp-config"));
     }
 
     #[test]

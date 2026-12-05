@@ -1,0 +1,19 @@
+[package]
+name = "draftmux-markup-view"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+draftmux-ui = { path = "../ui" }
+editor = { path = "../editor" }
+gpui.workspace = true
+markup = { path = "../markup" }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[features]
+# What a body draws, as text segments, for tests and captures.
+test-support = []

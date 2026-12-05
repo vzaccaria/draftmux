@@ -5,7 +5,8 @@ use gpui::{
     WindowBounds, WindowHandle, WindowOptions, actions, div, img, prelude::*, px, size,
 };
 
-use crate::{assets::APP_ICON, theme, update::CURRENT_VERSION};
+use crate::{assets::APP_ICON, update::CURRENT_VERSION};
+use draftmux_ui::theme;
 
 actions!(about, [OpenAbout, CloseAbout]);
 

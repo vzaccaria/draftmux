@@ -11,11 +11,11 @@ use gpui::{
 };
 use markup::Document;
 
-use crate::block_cache::BlockCache;
-use crate::inline_text::{HunkClick, MarkHandlers};
 use crate::markup_view::{self, Marks, Redline, RedlineColors, SelectBody};
-use crate::selectable::{self, TextSelection};
-use crate::theme;
+use draftmux_markup_view::block_cache::BlockCache;
+use draftmux_ui::inline_text::{HunkClick, MarkHandlers};
+use draftmux_ui::selectable::{self, TextSelection};
+use draftmux_ui::theme;
 
 pub(super) struct Preview {
     pub document: Option<Document>,
@@ -376,7 +376,7 @@ impl Preview {
                 .bg(palette.card)
                 .border_1()
                 .border_color(palette.card_ring)
-                .shadow(vec![super::shadow(palette.card_drop, 1., 3., 0.)])
+                .shadow(vec![draftmux_ui::shadow(palette.card_drop, 1., 3., 0.)])
                 .mx(px(-4.))
                 .mb(px(20.))
                 .children(fields.iter().enumerate().map(|(index, (key, value))| {

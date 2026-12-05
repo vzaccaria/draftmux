@@ -11,12 +11,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use draftmux_settings::{DraftBackend, Resolved, Settings};
-use draftmux_storage::{
-    Backend, ClaudeSession, Draft, DraftSettings, LinkedFile, NewDraft, OmpSession, PiSession,
-    Store, Target,
-};
+use draftmux_storage::{Draft, LinkedFile, NewDraft, Store, Target};
 
-use crate::{ipc, open, source};
+use crate::session::{self, AgentKind};
+use crate::{ipc, open};
 
 /// Opens `file` in the app, creating its draft if needed.
 pub fn main(file: &Path) -> Result<u8> {
@@ -26,6 +24,7 @@ pub fn main(file: &Path) -> Result<u8> {
     let env = Env {
         home: &home,
         claude: &open::claude_available,
+        agy: &open::agy_available,
         claude_config_dir: claude_config_dir.as_deref(),
     };
     let draft = find_or_create(&store, &open::load_settings(), file, &env)?;
@@ -50,6 +49,8 @@ pub struct Env<'a> {
     pub home: &'a Path,
     /// Fails unless the app can run Claude Code.
     pub claude: &'a dyn Fn() -> Result<(), String>,
+    /// Fails unless the app can run Antigravity's agy.
+    pub agy: &'a dyn Fn() -> Result<(), String>,
     /// The caller's `CLAUDE_CONFIG_DIR`.
     pub claude_config_dir: Option<&'a Path>,
 }
@@ -96,130 +97,43 @@ fn create(store: &Store, settings: &Settings, path: PathBuf, env: &Env) -> Resul
         title,
         source: None,
         cwd: cwd.clone(),
-        // Replaced by the session's.
-        backend: Backend::pi(env.home),
         note: None,
         summary: None,
-        settings: session_settings(kind, &resolved),
+        settings: session::draft_settings(&resolved, kind),
         file: Some(LinkedFile::new(&path, text.as_bytes())),
         text,
         on_send: None,
     };
-    store.create_with_session(new, |draft| {
-        empty_session(
+    store.create_with_session(new, |dir| {
+        session::empty(
             kind,
             &cwd,
-            &draft.session_dir(),
+            &dir.session_dir(),
             &resolved,
             env.home,
             env.claude_config_dir,
+            None,
         )
     })
 }
 
-/// The agent a new, empty session runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentKind {
-    Pi,
-    Omp,
-    Claude,
-}
-
 /// The agent a new draft without a source session runs on: pi or omp when
-/// the settings choose it, else Claude Code when the app can run it, else
-/// pi.
+/// the settings choose it; Antigravity when they choose it and the app can
+/// run agy; else Claude Code when the app can run it; else pi.
 pub fn agent_kind(resolved: &Resolved, env: &Env) -> AgentKind {
     match resolved.backend.value {
-        DraftBackend::Pi => AgentKind::Pi,
         DraftBackend::Omp => AgentKind::Omp,
+        DraftBackend::Agy if (env.agy)().is_ok() => AgentKind::Agy,
+        DraftBackend::Agy | DraftBackend::Pi => AgentKind::Pi,
         DraftBackend::SameAsSource if (env.claude)().is_ok() => AgentKind::Claude,
         DraftBackend::SameAsSource => AgentKind::Pi,
     }
 }
 
-/// The draft settings to keep with a new session on `kind`.
-pub fn session_settings(kind: AgentKind, resolved: &Resolved) -> DraftSettings {
-    match kind {
-        AgentKind::Pi => resolved.draft_settings(),
-        AgentKind::Omp => resolved.omp_draft_settings(),
-        AgentKind::Claude => DraftSettings {
-            // pi's; the Claude session keeps its own.
-            selection_model: None,
-            ..resolved.draft_settings()
-        },
-    }
-}
-
-/// A new, empty session on `kind` in `cwd`, with the settings `resolved`
-/// for it. A pi or omp session's file is written into `session_dir`; a
-/// Claude Code session is created when it first runs. `claude_config_dir`
-/// is the caller's `CLAUDE_CONFIG_DIR`.
-pub fn empty_session(
-    kind: AgentKind,
-    cwd: &Path,
-    session_dir: &Path,
-    resolved: &Resolved,
-    home: &Path,
-    claude_config_dir: Option<&Path>,
-) -> Result<Backend> {
-    match kind {
-        AgentKind::Claude => Ok(Backend::Claude(ClaudeSession {
-            session_id: uuid::Uuid::new_v4(),
-            transcript: None,
-            // Unset is `~/.claude`, where a login kept in the keychain is
-            // found.
-            config_dir: claude_config_dir
-                .filter(|dir| dir.is_absolute() && *dir != home.join(".claude"))
-                .map(Path::to_path_buf),
-            fork: None,
-            model: resolved
-                .claude_drafting_model
-                .value
-                .model()
-                .map(str::to_owned),
-            effort: None,
-            selection_model: resolved
-                .claude_selection_model
-                .value
-                .model()
-                .map(str::to_owned),
-        })),
-        AgentKind::Pi => {
-            let agent_dir = source::settings_profile(resolved.profile.value.as_deref(), home);
-            // Without an override the session names no model and pi uses
-            // the profile's default.
-            let model = match resolved.model_override() {
-                Some(model) => open::model_selection(model),
-                None => claude_convert::ModelSelection::default(),
-            };
-            let file = claude_convert::empty(cwd, &model, claude_convert::Agent::Pi)
-                .write_into(session_dir)?;
-            Ok(Backend::Pi(PiSession {
-                agent_dir,
-                session_file: Some(file),
-            }))
-        }
-        AgentKind::Omp => {
-            let profile = source::settings_omp_profile(resolved.omp_profile.value.as_deref(), home);
-            // Without an override the session names no model and omp
-            // starts it on the profile's default.
-            let model = match resolved.omp_model_override() {
-                Some(model) => open::model_selection(model),
-                None => claude_convert::ModelSelection::default(),
-            };
-            let file = claude_convert::empty(cwd, &model, claude_convert::Agent::Omp)
-                .write_into(session_dir)?;
-            Ok(Backend::Omp(OmpSession {
-                agent_dir: profile.dir,
-                profile: profile.name,
-                session_file: Some(file),
-            }))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use draftmux_storage::Backend;
+
     use super::*;
 
     fn no_claude() -> Result<(), String> {
@@ -230,6 +144,7 @@ mod tests {
         Env {
             home,
             claude,
+            agy: &|| Err("no agy".into()),
             claude_config_dir: None,
         }
     }

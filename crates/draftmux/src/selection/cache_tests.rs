@@ -12,7 +12,8 @@
 //! its default model, or `DRAFTMUX_TEST_PI_MODEL` (`provider/model`). How a
 //! provider caches differs (Anthropic by content and breakpoints with a
 //! retention, OpenAI by a key pi takes from the session ID), so run it on
-//! each kind of model the drafts use.
+//! each kind of model the drafts use. omp uses its default profile
+//! (`~/.omp/agent`) and its default model, or `DRAFTMUX_TEST_OMP_MODEL`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,7 +26,9 @@ use draftmux_pi_rpc::{Agent as PiAgent, AgentEvent, Disposition, Event, Flavor, 
 use futures::executor::block_on;
 use serde_json::Value;
 
-use super::stream::Usage;
+use draftmux_agent::generation::Usage;
+use draftmux_claude_rpc::DraftSession;
+
 use super::*;
 
 /// The least share of a request's input that must come from the cache.
@@ -69,24 +72,38 @@ fn assert_cached(name: &str, usage: Option<Usage>) {
     );
 }
 
-fn alternatives(cwd: &Path, word: &str) -> Request {
+fn alternatives(word: &str) -> Request {
     let text = format!("Hello team, a {word} update on the release.\n");
     let start = text.find(word).unwrap();
     Request {
-        cwd: cwd.to_path_buf(),
         target: Target::Slack,
         text: text.clone(),
         range: start..start + word.len(),
         action: Action::Alternatives,
+        alternatives: draftmux_settings::DEFAULT_ALTERNATIVES,
     }
 }
 
-fn select(backend: Backend, request: &Request, temp: &Path) -> Option<Usage> {
+/// A call on `agent` in `cwd` with `oneshot`, on the session's model.
+fn launch(agent: Agent, cwd: &Path, oneshot: Box<dyn Oneshot>) -> Launch {
+    Launch {
+        start: Start {
+            agent,
+            cwd: cwd.to_path_buf(),
+            config: SelectionConfig::default(),
+        },
+        oneshot,
+        described: "model of the session".into(),
+        summary: None,
+        streams: true,
+    }
+}
+
+fn select(launch: Launch, request: &Request, temp: &Path) -> Option<Usage> {
     let mut usage = None;
     run_with_usage(
-        backend,
+        launch,
         request,
-        &SelectionConfig::default(),
         temp,
         None,
         &AtomicBool::new(false),
@@ -97,7 +114,7 @@ fn select(backend: Backend, request: &Request, temp: &Path) -> Option<Usage> {
     usage
 }
 
-/// The draft's chat on pi, as the app runs it.
+/// The draft's chat on pi or omp, as the app runs it.
 struct PiChat {
     agent: PiAgent,
     events: futures::channel::mpsc::UnboundedReceiver<AgentEvent>,
@@ -114,7 +131,7 @@ impl PiChat {
         loop {
             assert!(Instant::now() < deadline, "the chat turn didn't settle");
             match self.events.try_recv() {
-                Ok(AgentEvent::Crashed { error, .. }) => panic!("pi crashed: {error}"),
+                Ok(AgentEvent::Crashed { error, .. }) => panic!("the agent crashed: {error}"),
                 Ok(AgentEvent::Pi(Event::AgentSettled { aborted })) => {
                     assert!(!aborted);
                     break;
@@ -151,6 +168,26 @@ fn cache_pi_chat_and_selection_calls_share_it() {
         PathBuf::from,
     );
     let model = std::env::var("DRAFTMUX_TEST_PI_MODEL").ok();
+    chat_and_selection_calls_share_it(Flavor::Pi, agent_dir, model);
+}
+
+/// [`cache_pi_chat_and_selection_calls_share_it`] on omp, whose chat
+/// resumes the session with `--resume` and whose selection calls always
+/// name a model.
+#[test]
+#[ignore = "runs the real omp and calls a model"]
+fn cache_omp_chat_and_selection_calls_share_it() {
+    let agent_dir = std::env::home_dir().unwrap().join(".omp/agent");
+    let model = std::env::var("DRAFTMUX_TEST_OMP_MODEL").ok();
+    chat_and_selection_calls_share_it(Flavor::Omp { profile: None }, agent_dir, model);
+}
+
+fn chat_and_selection_calls_share_it(flavor: Flavor, agent_dir: PathBuf, model: Option<String>) {
+    let program = flavor.name();
+    let agent = match flavor {
+        Flavor::Pi => Agent::Pi,
+        Flavor::Omp { .. } => Agent::Omp,
+    };
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("cwd");
     let draft = tmp.path().join("draft");
@@ -167,14 +204,14 @@ fn cache_pi_chat_and_selection_calls_share_it() {
     fs::write(draft.join("meta.json"), r#"{"target":"slack"}"#).unwrap();
 
     // The draft's session, with a conversation worth caching.
-    let mut source = Command::new("pi");
+    let mut source = Command::new(program);
     source
         .args(["-p", "--session-dir"])
         .arg(&sessions)
         .current_dir(&cwd)
-        .env("PI_CODING_AGENT_DIR", &agent_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null());
+    flavor.set_profile(&mut source, &agent_dir);
     if let Some(model) = &model {
         source.arg("--model").arg(model);
     }
@@ -198,29 +235,42 @@ fn cache_pi_chat_and_selection_calls_share_it() {
 
     let extension = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extension/draftmux.ts");
     let spec = LaunchSpec {
-        command: Arc::new(|| Command::new("pi")),
-        flavor: Flavor::Pi,
+        command: Arc::new(move || Command::new(program)),
+        flavor: flavor.clone(),
         session_file: session_file.clone(),
-        extension: extension.clone(),
         cwd: cwd.clone(),
         agent_dir: agent_dir.clone(),
-        draft_path: draft.join("draft.md"),
-        instructions: None,
-        summary: None,
         context_files: true,
+        draft: Some(draftmux_pi_rpc::DraftExtension {
+            extension: extension.clone(),
+            draft_path: draft.join("draft.md"),
+            instructions: None,
+            summary: None,
+        }),
     };
-    let (agent, events) = PiAgent::new(spec, Duration::from_secs(60), Duration::from_secs(300));
+    let (chat_agent, events) =
+        PiAgent::new(spec, Duration::from_secs(60), Duration::from_secs(300));
     let mut chat = PiChat {
-        agent,
+        agent: chat_agent,
         events,
         session_file: session_file.clone(),
     };
-    let backend = || Backend::Pi {
-        flavor: Flavor::Pi,
-        pi: Command::new("pi"),
-        extension: extension.clone(),
-        session_file: session_file.clone(),
-        agent_dir: agent_dir.clone(),
+    let backend = || {
+        launch(
+            agent,
+            &cwd,
+            Box::new(draftmux_pi_rpc::oneshot::Oneshot {
+                flavor: flavor.clone(),
+                pi: Command::new(program),
+                cwd: cwd.clone(),
+                session_file: session_file.clone(),
+                agent_dir: agent_dir.clone(),
+                extension: extension.clone(),
+                model: None,
+                thinking: None,
+                context_files: true,
+            }),
+        )
     };
     let ask = "Reply with exactly OK. Don't use tools or edit the draft.";
 
@@ -228,16 +278,16 @@ fn cache_pi_chat_and_selection_calls_share_it() {
     chat.turn(ask);
     assert_cached(
         "selection after the chat",
-        select(backend(), &alternatives(&cwd, "quick"), &temp),
+        select(backend(), &alternatives("quick"), &temp),
     );
     assert_cached(
         "another selection",
-        select(backend(), &alternatives(&cwd, "short"), &temp),
+        select(backend(), &alternatives("short"), &temp),
     );
     assert_cached("the next chat turn", chat.turn(ask));
     assert_cached(
         "selection after that turn",
-        select(backend(), &alternatives(&cwd, "brief"), &temp),
+        select(backend(), &alternatives("brief"), &temp),
     );
     chat.agent.stop();
 }
@@ -305,18 +355,27 @@ fn cache_claude_selection_calls_share_it() {
     // Claude's directory for the temporary cwd, empty now.
     let _ = fs::remove_dir(stored.parent().unwrap());
 
-    let backend = || Backend::Claude {
-        program: program.clone(),
-        env: std::env::vars_os().collect(),
-        session: session.clone(),
+    let backend = || {
+        launch(
+            Agent::Claude,
+            &cwd,
+            super::launch::claude(
+                program.clone(),
+                std::env::vars_os().collect(),
+                cwd.clone(),
+                session.clone(),
+                None,
+                None,
+            ),
+        )
     };
-    select(backend(), &alternatives(&cwd, "quick"), &temp);
+    select(backend(), &alternatives("quick"), &temp);
     assert_cached(
         "another selection",
-        select(backend(), &alternatives(&cwd, "short"), &temp),
+        select(backend(), &alternatives("short"), &temp),
     );
     assert_cached(
         "a third selection",
-        select(backend(), &alternatives(&cwd, "brief"), &temp),
+        select(backend(), &alternatives("brief"), &temp),
     );
 }

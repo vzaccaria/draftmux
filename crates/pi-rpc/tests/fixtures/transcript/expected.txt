@@ -141,8 +141,8 @@ busy=false
 1 tool call_47cba3e46b3549ae9b8ea13b3e4adb19|fc_08970c17d590712f016af0941d143887d2a02582f7e2353d83 "read" Read "draft.md" [done error=false] dur=Some(1ms) err=false running=false stats=None out="Hello world draft." diff=None body=["Hello world draft."] expanded=false
 2 tool call_f7fe8d29560d4aaf8e38cee8a5e6f6b5|fc_08970c17d590712f016af0941fea1887d283a27e12d60b26bb "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((200, Some(1))) out="Successfully wrote to /tmp/draft/draft/draft.md" diff=None body=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "128", "129", "130", "131", "132", "133", "134", "135", "136", "137", "138", "139", "140", "141", "142", "143", "144", "145", "146", "147", "148", "149", "150", "151", "152", "153", "154", "155", "156", "157", "158", "159", "160", "161", "162", "163", "164", "165", "166", "167", "168", "169", "170", "171", "172", "173", "174", "175", "176", "177", "178", "179", "180", "181", "182", "183", "184", "185", "186", "187", "188", "189", "190", "191", "192", "193", "194", "195", "196", "197", "198", "199", "200"] expanded=false
 3 assistant Document { blocks: [Paragraph([Span { text: "Updated the draft with 1–200, one number per line.", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }])] }
-4 failure None Some(Prompt("Count slowly from 1 to 200, one number per line."))
-retry_at 4 Prompt("Count slowly from 1 to 200, one number per line.")
+4 failure None Some(Prompt([Text("Count slowly from 1 to 200, one number per line.")]))
+retry_at 4 Prompt([Text("Count slowly from 1 to 200, one number per line.")])
 
 # live events
 ## sent
@@ -370,8 +370,8 @@ busy=false
 8 tool w1 "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((3, Some(2))) out="Wrote" diff=None body=["one", "two", "three"] expanded=false
 9 tool e1 "edit" Edited "draft.md" [done error=false] dur=Some(4ms) err=false running=false stats=Some((1, Some(1))) out="Edited" diff=Some([Context("one"), Removed("two"), Added("2"), Context("three")]) body=["Edited"] expanded=false
 10 tool e2 "edit" Edited "notes.txt" [done error=true] dur=Some(1ms) err=true running=false stats=None out="Draftmux: edit is limited to the draft file" diff=None body=["Draftmux: edit is limited to the draft file"] expanded=false
-11 failure Some("The model returned an error") Some(Prompt("go"))
-retry_at 11 Prompt("go")
+11 failure Some("The model returned an error") Some(Prompt([Text("go")]))
+retry_at 11 Prompt([Text("go")])
 ## change None
 busy=true
 0 user "go" []
@@ -385,7 +385,7 @@ busy=true
 8 tool w1 "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((3, Some(2))) out="Wrote" diff=None body=["one", "two", "three"] expanded=false
 9 tool e1 "edit" Edited "draft.md" [done error=false] dur=Some(4ms) err=false running=false stats=Some((1, Some(1))) out="Edited" diff=Some([Context("one"), Removed("two"), Added("2"), Context("three")]) body=["Edited"] expanded=false
 10 tool e2 "edit" Edited "notes.txt" [done error=true] dur=Some(1ms) err=true running=false stats=None out="Draftmux: edit is limited to the draft file" diff=None body=["Draftmux: edit is limited to the draft file"] expanded=false
-11 failure Some("The model returned an error") Some(Prompt("go"))
+11 failure Some("The model returned an error") Some(Prompt([Text("go")]))
 ## change Some(12)
 busy=true
 0 user "go" []
@@ -399,7 +399,7 @@ busy=true
 8 tool w1 "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((3, Some(2))) out="Wrote" diff=None body=["one", "two", "three"] expanded=false
 9 tool e1 "edit" Edited "draft.md" [done error=false] dur=Some(4ms) err=false running=false stats=Some((1, Some(1))) out="Edited" diff=Some([Context("one"), Removed("two"), Added("2"), Context("three")]) body=["Edited"] expanded=false
 10 tool e2 "edit" Edited "notes.txt" [done error=true] dur=Some(1ms) err=true running=false stats=None out="Draftmux: edit is limited to the draft file" diff=None body=["Draftmux: edit is limited to the draft file"] expanded=false
-11 failure Some("The model returned an error") Some(Prompt("go"))
+11 failure Some("The model returned an error") Some(Prompt([Text("go")]))
 12 user "started by an extension" []
 ## change Some(13)
 busy=true
@@ -414,7 +414,7 @@ busy=true
 8 tool w1 "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((3, Some(2))) out="Wrote" diff=None body=["one", "two", "three"] expanded=false
 9 tool e1 "edit" Edited "draft.md" [done error=false] dur=Some(4ms) err=false running=false stats=Some((1, Some(1))) out="Edited" diff=Some([Context("one"), Removed("two"), Added("2"), Context("three")]) body=["Edited"] expanded=false
 10 tool e2 "edit" Edited "notes.txt" [done error=true] dur=Some(1ms) err=true running=false stats=None out="Draftmux: edit is limited to the draft file" diff=None body=["Draftmux: edit is limited to the draft file"] expanded=false
-11 failure Some("The model returned an error") Some(Prompt("go"))
+11 failure Some("The model returned an error") Some(Prompt([Text("go")]))
 12 user "started by an extension" []
 13 assistant Document { blocks: [Paragraph([Span { text: "No stream", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }])] }
 ## change Some(14)
@@ -430,7 +430,7 @@ busy=true
 8 tool w1 "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((3, Some(2))) out="Wrote" diff=None body=["one", "two", "three"] expanded=false
 9 tool e1 "edit" Edited "draft.md" [done error=false] dur=Some(4ms) err=false running=false stats=Some((1, Some(1))) out="Edited" diff=Some([Context("one"), Removed("two"), Added("2"), Context("three")]) body=["Edited"] expanded=false
 10 tool e2 "edit" Edited "notes.txt" [done error=true] dur=Some(1ms) err=true running=false stats=None out="Draftmux: edit is limited to the draft file" diff=None body=["Draftmux: edit is limited to the draft file"] expanded=false
-11 failure Some("The model returned an error") Some(Prompt("go"))
+11 failure Some("The model returned an error") Some(Prompt([Text("go")]))
 12 user "started by an extension" []
 13 assistant Document { blocks: [Paragraph([Span { text: "No stream", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }])] }
 14 tool r1 "read" Reading "/etc/hosts" [running] dur=None err=false running=true stats=None out="" diff=None body=[] expanded=false
@@ -447,12 +447,12 @@ busy=false
 8 tool w1 "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((3, Some(2))) out="Wrote" diff=None body=["one", "two", "three"] expanded=false
 9 tool e1 "edit" Edited "draft.md" [done error=false] dur=Some(4ms) err=false running=false stats=Some((1, Some(1))) out="Edited" diff=Some([Context("one"), Removed("two"), Added("2"), Context("three")]) body=["Edited"] expanded=false
 10 tool e2 "edit" Edited "notes.txt" [done error=true] dur=Some(1ms) err=true running=false stats=None out="Draftmux: edit is limited to the draft file" diff=None body=["Draftmux: edit is limited to the draft file"] expanded=false
-11 failure Some("The model returned an error") Some(Prompt("go"))
+11 failure Some("The model returned an error") Some(Prompt([Text("go")]))
 12 user "started by an extension" []
 13 assistant Document { blocks: [Paragraph([Span { text: "No stream", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }])] }
 14 tool r1 "read" Read "/etc/hosts" [stopped] dur=None err=false running=false stats=None out="" diff=None body=["No output"] expanded=false
-15 failure None Some(Prompt("started by an extension"))
-retry_at 15 Prompt("started by an extension")
+15 failure None Some(Prompt([Text("started by an extension")]))
+retry_at 15 Prompt([Text("started by an extension")])
 
 # live quoted
 ## sent
@@ -464,15 +464,15 @@ busy=true
 ## change Some(1)
 busy=false
 0 user "shorter" [Quote { text: "two", lines: (2, 2), range: 4..7 }]
-1 failure None Some(Prompt("<draftmux-selection lines=\"2-2\" bytes=\"4-7\">\ntwo\n</draftmux-selection>\nThe user selected the text above in the draft file (line numbers from 1, byte offsets from 0). When their message says \"this\", \"the selection\" or \"the selected part\", it means that text: change only that part of the draft unless they ask otherwise, and if the same text appears elsewhere, change the one at these lines.\n\nshorter"))
-retry_at 1 Prompt("<draftmux-selection lines=\"2-2\" bytes=\"4-7\">\ntwo\n</draftmux-selection>\nThe user selected the text above in the draft file (line numbers from 1, byte offsets from 0). When their message says \"this\", \"the selection\" or \"the selected part\", it means that text: change only that part of the draft unless they ask otherwise, and if the same text appears elsewhere, change the one at these lines.\n\nshorter")
+1 failure None Some(Prompt([Text("<draftmux-selection lines=\"2-2\" bytes=\"4-7\">\ntwo\n</draftmux-selection>\nThe user selected the text above in the draft file (line numbers from 1, byte offsets from 0). When their message says \"this\", \"the selection\" or \"the selected part\", it means that text: change only that part of the draft unless they ask otherwise, and if the same text appears elsewhere, change the one at these lines.\n\nshorter")]))
+retry_at 1 Prompt([Text("<draftmux-selection lines=\"2-2\" bytes=\"4-7\">\ntwo\n</draftmux-selection>\nThe user selected the text above in the draft file (line numbers from 1, byte offsets from 0). When their message says \"this\", \"the selection\" or \"the selected part\", it means that text: change only that part of the draft unless they ask otherwise, and if the same text appears elsewhere, change the one at these lines.\n\nshorter")])
 
 # crash
 busy=false
 0 user "go" []
 1 tool 1 "bash" Ran "sleep 9" [stopped] dur=None err=false running=false stats=None out="" diff=None body=["$ sleep 9"] expanded=false
-2 failure Some("pi exited") Some(Prompt("go"))
-retry_at 2 Prompt("go")
+2 failure Some("pi exited") Some(Prompt([Text("go")]))
+retry_at 2 Prompt([Text("go")])
 
 # history sample earlier=2
 busy=false
@@ -484,12 +484,12 @@ busy=false
 5 assistant Document { blocks: [Paragraph([Span { text: "Done.", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }]), Paragraph([Span { text: "Really.", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }])] }
 6 notice "Earlier messages were compacted"
 7 user "again" []
-8 failure None Some(Prompt("again"))
+8 failure None Some(Prompt([Text("again")]))
 9 user "once more" []
 10 assistant Document { blocks: [Paragraph([Span { text: "Partial", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }])] }
-11 failure Some("rate limited") Some(Prompt("once more"))
-12 failure Some("The model returned an error") Some(Prompt("once more"))
-retry_at 12 Prompt("once more")
+11 failure Some("rate limited") Some(Prompt([Text("once more")]))
+12 failure Some("The model returned an error") Some(Prompt([Text("once more")]))
+retry_at 12 Prompt([Text("once more")])
 
 # history sample-before-marker earlier=3
 busy=false
@@ -515,5 +515,5 @@ busy=false
 1 tool call_47cba3e46b3549ae9b8ea13b3e4adb19|fc_08970c17d590712f016af0941d143887d2a02582f7e2353d83 "read" Read "draft.md" [done error=false] dur=Some(1ms) err=false running=false stats=None out="Hello world draft." diff=None body=["Hello world draft."] expanded=false
 2 tool call_f7fe8d29560d4aaf8e38cee8a5e6f6b5|fc_08970c17d590712f016af0941fea1887d283a27e12d60b26bb "write" Wrote "draft.md" [done error=false] dur=Some(2ms) err=false running=false stats=Some((200, None)) out="Successfully wrote to /tmp/draft/draft/draft.md" diff=None body=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64", "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80", "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "128", "129", "130", "131", "132", "133", "134", "135", "136", "137", "138", "139", "140", "141", "142", "143", "144", "145", "146", "147", "148", "149", "150", "151", "152", "153", "154", "155", "156", "157", "158", "159", "160", "161", "162", "163", "164", "165", "166", "167", "168", "169", "170", "171", "172", "173", "174", "175", "176", "177", "178", "179", "180", "181", "182", "183", "184", "185", "186", "187", "188", "189", "190", "191", "192", "193", "194", "195", "196", "197", "198", "199", "200"] expanded=false
 3 assistant Document { blocks: [Paragraph([Span { text: "Updated the draft with 1–200, one number per line.", style: SpanStyle { strong: false, emph: false, strike: false, code: false }, link: None }])] }
-4 failure None Some(Prompt("Count slowly from 1 to 200, one number per line."))
-retry_at 4 Prompt("Count slowly from 1 to 200, one number per line.")
+4 failure None Some(Prompt([Text("Count slowly from 1 to 200, one number per line.")]))
+retry_at 4 Prompt([Text("Count slowly from 1 to 200, one number per line.")])

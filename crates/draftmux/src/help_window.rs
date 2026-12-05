@@ -91,7 +91,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "Keep as a draft with that command, then archive",
             ),
             (
-                editor::by_platform!("⌘.", "Ctrl+."),
+                editor::by_platform!("⌘⇧.", "Ctrl+Shift+."),
                 "Leave it unsent and hide Draftmux",
             ),
             (

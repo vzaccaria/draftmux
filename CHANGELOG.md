@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Changed: Cancel for a draft with a send command moves from `⌘.` to `⌘⇧.`,
+  the same key nvim gets in a terminal, where macOS turns `⌘.` into Esc.
+
 ## vz-v1.0.0-rc.2 (2026-12-05)
 
 - New: `draftmux open --no-session --draft-file <file>` opens a draft for a

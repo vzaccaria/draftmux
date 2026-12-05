@@ -20,7 +20,12 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(editor::secondary!("shift-enter"), SendDraft, None),
         KeyBinding::new(editor::secondary!("shift-s"), KeepDraft, None),
-        KeyBinding::new(editor::secondary!("."), CancelDraft, None),
+        // ⌘⇧. as nvim gets it in a terminal, where macOS turns ⌘. into Esc.
+        // gpui names the shifted key by its character, which depends on the
+        // layout: `>` on US, `:` on Italian.
+        KeyBinding::new(editor::secondary!("shift-."), CancelDraft, None),
+        KeyBinding::new(editor::secondary!(">"), CancelDraft, None),
+        KeyBinding::new(editor::secondary!(":"), CancelDraft, None),
     ]);
 }
 

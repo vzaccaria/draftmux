@@ -839,6 +839,7 @@ mod tests {
             updated_at: Default::default(),
             on_send: None,
             sent_at: None,
+            kept_at: None,
         }
     }
 

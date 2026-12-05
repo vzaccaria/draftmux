@@ -35,7 +35,7 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("esc", "Drop it"),
             (
-                editor::by_platform!("⌘⇧↩", "Ctrl+Shift+Enter"),
+                editor::by_platform!("⌥⌘↩", "Ctrl+Alt+Enter"),
                 "Pick from several continuations",
             ),
             ("Select text", "Rewrite it with an action or a comment"),
@@ -85,6 +85,14 @@ const SECTIONS: &[(&str, &[(&str, &str)])] = &[
             (
                 editor::by_platform!("⌘⇧↩", "Ctrl+Shift+Enter"),
                 "Send with the command the agent left, then archive",
+            ),
+            (
+                editor::by_platform!("⌘⇧S", "Ctrl+Shift+S"),
+                "Keep as a draft with that command, then archive",
+            ),
+            (
+                editor::by_platform!("⌘.", "Ctrl+."),
+                "Leave it unsent and hide Draftmux",
             ),
             (
                 editor::by_platform!("⌘⇧E", "Ctrl+Shift+E"),

@@ -55,7 +55,7 @@ use crate::selectable::{
 use crate::selection_popover::{SelectionPopover, SelectionPopoverEvent};
 use crate::source_map::SourceMap;
 use crate::theme::{self, Palette};
-use crate::send::{self, SendDraft};
+use crate::send::{self, CancelDraft, KeepDraft, SendDraft};
 use crate::update::{self, Updater};
 
 actions!(
@@ -387,7 +387,13 @@ impl Render for Chrome {
                     this.save_to_file(false, window, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &SendDraft, window, cx| this.send(window, cx)))
+            .on_action(cx.listener(|this, _: &SendDraft, window, cx| {
+                this.hand_over(send::Action::Send, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &KeepDraft, window, cx| {
+                this.hand_over(send::Action::Draft, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CancelDraft, _, cx| this.cancel_hand_over(cx)))
             .on_action(cx.listener(|this, _: &review::ToggleReview, window, cx| {
                 this.toggle_review(window, cx)
             }))
@@ -1754,10 +1760,10 @@ impl Chrome {
     }
 
     /// Runs the command the handing-off agent left to send the selected
-    /// draft (`draftmux open --on-send`), then archives the draft, and quits
-    /// once no draft is left. On failure the draft stays and the error
-    /// shows.
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// draft (`draftmux open --on-send`), asking it to send the message or
+    /// keep it as a draft, then archives the draft, and quits once no draft
+    /// is left. On failure the draft stays and the error shows.
+    fn hand_over(&mut self, action: send::Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.sending.is_some() {
             return;
         }
@@ -1784,44 +1790,68 @@ impl Chrome {
         let request = send::Request {
             id,
             command,
+            action,
             cwd,
             text,
         };
         let ready = shell_env::ShellEnv::ready(cx);
-        self.show_toast("Sending…", cx);
+        self.show_toast(
+            match action {
+                send::Action::Send => "Sending…",
+                send::Action::Draft => "Keeping as draft…",
+            },
+            cx,
+        );
         self.sending = Some(cx.spawn_in(window, async move |this, cx| {
             let env = ready.await;
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     send::run(env.command(std::path::Path::new("/bin/sh")), &request)
-                        .map(|()| request.id)
+                        .map(|line| (request.id, line))
                 })
                 .await;
-            this.update_in(cx, |this, window, cx| this.sent(result, window, cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                this.handed_over(action, result, window, cx)
+            })
+            .ok();
         }));
         cx.notify();
     }
 
-    /// Archives the draft [`Chrome::send`] sent, or shows why it wasn't.
-    fn sent(&mut self, result: Result<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Archives the draft [`Chrome::hand_over`] handed over, confirming
+    /// with the command's last line, or shows why it wasn't.
+    fn handed_over(
+        &mut self,
+        action: send::Action,
+        result: Result<(String, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sending = None;
-        let id = match result {
-            Ok(id) => id,
+        let (id, line) = match result {
+            Ok(done) => done,
             Err(err) => {
                 self.show_error(format!("Couldn't send: {err:#}"), cx);
                 cx.notify();
                 return;
             }
         };
-        if let Err(err) = self
-            .store
-            .update_meta(&id, |meta| meta.sent_at = Some(Utc::now()))
-        {
-            eprintln!("draftmux: recording that draft {id} was sent: {err:#}");
+        let now = Utc::now();
+        if let Err(err) = self.store.update_meta(&id, |meta| match action {
+            send::Action::Send => meta.sent_at = Some(now),
+            send::Action::Draft => meta.kept_at = Some(now),
+        }) {
+            eprintln!("draftmux: recording what draft {id}'s command did: {err:#}");
         }
-        self.archive(&id, "Sent and archived", window, cx);
+        let toast = line.unwrap_or_else(|| {
+            match action {
+                send::Action::Send => "Sent and archived",
+                send::Action::Draft => "Kept as a draft and archived",
+            }
+            .to_owned()
+        });
+        self.archive(&id, toast, window, cx);
         // The sample isn't a draft the user is working on.
         let none_left = self
             .session
@@ -1833,6 +1863,26 @@ impl Chrome {
             cx.quit();
         }
         cx.notify();
+    }
+
+    /// Leaves a draft with a send command as it is and hides the app, so
+    /// nothing reaches the command's destination; the draft stays active.
+    fn cancel_hand_over(&mut self, cx: &mut Context<Self>) {
+        let handed_off = self
+            .session
+            .drafts()
+            .current()
+            .is_some_and(|draft| draft.meta.on_send.is_some());
+        if !handed_off || self.sending.is_some() {
+            return;
+        }
+        match self.session.flush() {
+            Ok(()) => cx.hide(),
+            Err(err) => {
+                self.show_error(format!("Couldn't save the draft: {err:#}"), cx);
+                cx.notify();
+            }
+        }
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2060,7 +2110,11 @@ impl Chrome {
             )
             .child(target_switch(target, self.github_menu, palette, cx))
             .children(has_file.then(|| save_button(palette, cx)))
-            .children(has_send.then(|| send_button(self.sending.is_some(), palette, cx)))
+            .when(has_send, |bar| {
+                let sending = self.sending.is_some();
+                bar.child(hand_over_button(send::Action::Draft, sending, palette, cx))
+                    .child(hand_over_button(send::Action::Send, sending, palette, cx))
+            })
             .child(copy::button(
                 palette,
                 self.copied.as_ref().map(|(serial, _)| *serial),
@@ -2101,11 +2155,29 @@ fn save_button(palette: &Palette, cx: &mut Context<Chrome>) -> impl IntoElement 
         )
 }
 
-/// The toolbar button that runs the command the handing-off agent left to
-/// send the draft; dimmed while it runs.
-fn send_button(sending: bool, palette: &Palette, cx: &mut Context<Chrome>) -> impl IntoElement {
+/// The toolbar button that runs the command the handing-off agent left,
+/// asking it to send the message or keep it as a draft; dimmed while it
+/// runs.
+fn hand_over_button(
+    action: send::Action,
+    sending: bool,
+    palette: &Palette,
+    cx: &mut Context<Chrome>,
+) -> impl IntoElement {
+    let (id, label, keys) = match action {
+        send::Action::Send => (
+            "send-draft",
+            "Send",
+            editor::by_platform!("⌘⇧↩", "Ctrl+Shift+Enter"),
+        ),
+        send::Action::Draft => (
+            "keep-draft",
+            "Keep as Draft",
+            editor::by_platform!("⌘⇧S", "Ctrl+Shift+S"),
+        ),
+    };
     div()
-        .id("send-draft")
+        .id(id)
         .flex_none()
         .h(px(24.))
         .px(px(9.))
@@ -2120,15 +2192,17 @@ fn send_button(sending: bool, palette: &Palette, cx: &mut Context<Chrome>) -> im
             button
                 .hover(|style| style.bg(palette.hover))
                 .active(|style| style.opacity(0.8))
-                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.hand_over(action, window, cx)
+                }))
         })
-        .child("Send")
+        .child(label)
         .child(
             div()
                 .text_size(px(11.))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(palette.faint)
-                .child(editor::by_platform!("⌘⇧↩", "Ctrl+Shift+Enter")),
+                .child(keys),
         )
 }
 

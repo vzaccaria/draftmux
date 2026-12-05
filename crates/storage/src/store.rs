@@ -175,6 +175,7 @@ impl Store {
                 file: new.file,
                 on_send: new.on_send,
                 sent_at: None,
+                kept_at: None,
                 blank,
                 created_at: now,
                 updated_at: now,

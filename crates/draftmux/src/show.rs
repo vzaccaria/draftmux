@@ -49,6 +49,9 @@ struct JsonOutput<'a> {
     /// When the app's Send ran it successfully.
     #[serde(skip_serializing_if = "Option::is_none")]
     sent_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the app's Keep as Draft ran it successfully.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_at: Option<chrono::DateTime<chrono::Utc>>,
     body: &'a str,
     fields: &'a markup::frontmatter::Fields,
 }
@@ -100,6 +103,7 @@ fn run(args: &Args, store: &Store, out: &mut impl Write, err: &mut impl Write) -
                 file,
                 on_send: draft.meta.on_send.as_deref(),
                 sent_at: draft.meta.sent_at,
+                kept_at: draft.meta.kept_at,
                 body: parsed.body,
                 fields: &parsed.fields,
             };

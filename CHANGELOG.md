@@ -9,11 +9,14 @@
   session still continues on omp in its own profile.
 - New: a Letterbox target (`--target letterbox`) previews an email as
   Letterbox sends it, with its default stylesheet.
-- New: an agent can leave a draft's sending to Draftmux with
-  `draftmux open --on-send '<command>'`. Send (`⌘⇧↩`, or the toolbar's Send
-  button) runs the command with the body on stdin and the frontmatter fields
-  in `DRAFTMUX_FIELD_<NAME>`, then archives the draft and quits when no other
-  draft is open; `show --json` reports `sent_at`.
+- New: an agent can leave a draft's fate to Draftmux with
+  `draftmux open --on-send '<command>'`. Send (`⌘⇧↩`) and Keep as Draft
+  (`⌘⇧S`), also in the toolbar and the Draft menu, run the command with the
+  body on stdin, the frontmatter fields in `DRAFTMUX_FIELD_<NAME>` and the
+  action in `DRAFTMUX_ACTION`, show its last line, then archive the draft and
+  quit when no other draft is open; Cancel (`⌘.`) runs nothing and hides
+  Draftmux. `show --json` reports `sent_at` or `kept_at`.
+- Changed: picking from several continuations moves to `⌥⌘↩`.
 
 ## vz-v1.0.0-rc.1 (2026-12-02)
 

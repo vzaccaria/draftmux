@@ -210,6 +210,8 @@ fn run_app() -> Result<()> {
                 MenuItem::action("Copy", copy::Copy),
                 MenuItem::action("Format", format::Format),
                 MenuItem::action("Send", send::SendDraft),
+                MenuItem::action("Keep as Draft", send::KeepDraft),
+                MenuItem::action("Cancel Sending", send::CancelDraft),
                 MenuItem::separator(),
                 MenuItem::action("Compact Session", chat::CompactSession),
             ]),

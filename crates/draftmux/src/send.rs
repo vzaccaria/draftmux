@@ -1,7 +1,7 @@
-//! The Send action: runs the command the handing-off agent left with
-//! `draftmux open --on-send`, which takes the message from there, such as
-//! putting an email in Letterbox's Outbox. The window then archives the
-//! draft.
+//! The Send and Keep as Draft actions: run the command the handing-off
+//! agent left with `draftmux open --on-send`, which takes the message from
+//! there, such as putting an email in Letterbox's Outbox or Drafts. The
+//! window then archives the draft. Cancel leaves it as it is.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -10,24 +10,42 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use gpui::{App, KeyBinding, actions};
 
-actions!(send, [SendDraft]);
+actions!(send, [SendDraft, KeepDraft, CancelDraft]);
 
 /// How much of a failed command's output the error quotes.
 const DETAIL_LINES: usize = 3;
 const DETAIL_CHARS: usize = 300;
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
-        editor::secondary!("shift-enter"),
-        SendDraft,
-        None,
-    )]);
+    cx.bind_keys([
+        KeyBinding::new(editor::secondary!("shift-enter"), SendDraft, None),
+        KeyBinding::new(editor::secondary!("shift-s"), KeepDraft, None),
+        KeyBinding::new(editor::secondary!("."), CancelDraft, None),
+    ]);
 }
 
-/// A draft to send with its `on_send` command.
+/// What the command is asked to do with the message, in `DRAFTMUX_ACTION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Send,
+    /// Keep it as a draft at the destination, unsent.
+    Draft,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+            Self::Draft => "draft",
+        }
+    }
+}
+
+/// A draft to hand to its `on_send` command.
 pub struct Request {
     pub id: String,
     pub command: String,
+    pub action: Action,
     /// The draft's directory, where the command runs.
     pub cwd: PathBuf,
     /// The draft's text in Markdown, frontmatter included.
@@ -37,14 +55,16 @@ pub struct Request {
 /// Runs `request`'s command with `sh`, a `/bin/sh` carrying the
 /// environment to run it in, and waits for it. The command reads the body
 /// without frontmatter on stdin, each frontmatter field in
-/// `DRAFTMUX_FIELD_<NAME>` and the draft's ID in `DRAFTMUX_DRAFT_ID`. A
-/// failure quotes the end of what the command printed.
-pub fn run(mut sh: Command, request: &Request) -> Result<()> {
+/// `DRAFTMUX_FIELD_<NAME>`, the draft's ID in `DRAFTMUX_DRAFT_ID` and the
+/// action in `DRAFTMUX_ACTION`. Returns the last line the command printed,
+/// its result for the user; a failure quotes the end of what it printed.
+pub fn run(mut sh: Command, request: &Request) -> Result<Option<String>> {
     let draft = markup::frontmatter::parse(&request.text);
     sh.arg("-c")
         .arg(&request.command)
         .current_dir(&request.cwd)
         .env("DRAFTMUX_DRAFT_ID", &request.id)
+        .env("DRAFTMUX_ACTION", request.action.name())
         .envs(
             draft
                 .fields
@@ -66,7 +86,12 @@ pub fn run(mut sh: Command, request: &Request) -> Result<()> {
         .context("couldn't wait for the send command")?;
     writer.join().ok();
     if output.status.success() {
-        return Ok(());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Ok(stdout
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(str::to_owned));
     }
     let status = match output.status.code() {
         Some(code) => format!("exited with {code}"),
@@ -121,6 +146,7 @@ mod tests {
         Request {
             id: "draft-1".into(),
             command: command.into(),
+            action: Action::Send,
             cwd: dir.to_owned(),
             text: text.into(),
         }
@@ -130,14 +156,31 @@ mod tests {
     fn hands_the_body_on_stdin_and_the_fields_in_the_environment() {
         let dir = tempfile::tempdir().unwrap();
         let text = "---\nto: \"Ada Lovelace, Bob\"\nreply-to: Carol\nsubject: Plan\n---\nHi Ada,\n\nsee you.\n";
-        let command = r#"cat > body.md; printf '%s\n' "$DRAFTMUX_DRAFT_ID" "$DRAFTMUX_FIELD_TO" "$DRAFTMUX_FIELD_REPLY_TO" "$DRAFTMUX_FIELD_SUBJECT" "${DRAFTMUX_FIELD_CC-unset}" > env"#;
+        let command = r#"cat > body.md; printf '%s\n' "$DRAFTMUX_DRAFT_ID" "$DRAFTMUX_ACTION" "$DRAFTMUX_FIELD_TO" "$DRAFTMUX_FIELD_REPLY_TO" "$DRAFTMUX_FIELD_SUBJECT" "${DRAFTMUX_FIELD_CC-unset}" > env"#;
         run(Command::new("/bin/sh"), &request(dir.path(), command, text)).unwrap();
         let read = |name| std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert_eq!(read("body.md"), "Hi Ada,\n\nsee you.\n");
         assert_eq!(
             read("env"),
-            "draft-1\nAda Lovelace, Bob\nCarol\nPlan\nunset\n"
+            "draft-1\nsend\nAda Lovelace, Bob\nCarol\nPlan\nunset\n"
         );
+    }
+
+    #[test]
+    fn returns_the_last_printed_line_and_passes_the_draft_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keep = request(
+            dir.path(),
+            r#"echo working; echo "kept as $DRAFTMUX_ACTION"; echo"#,
+            "body",
+        );
+        keep.action = Action::Draft;
+        assert_eq!(
+            run(Command::new("/bin/sh"), &keep).unwrap().as_deref(),
+            Some("kept as draft")
+        );
+        let silent = request(dir.path(), "true", "body");
+        assert_eq!(run(Command::new("/bin/sh"), &silent).unwrap(), None);
     }
 
     #[test]

@@ -50,6 +50,9 @@ pub struct Meta {
     pub on_send: Option<String>,
     /// When the app's Send last ran [`Meta::on_send`] successfully.
     pub sent_at: Option<DateTime<Utc>>,
+    /// When the app's Keep as Draft last ran [`Meta::on_send`]
+    /// successfully, leaving the message an unsent draft.
+    pub kept_at: Option<DateTime<Utc>>,
     /// Whether the draft was started blank in the app. A blank draft left
     /// empty is deleted rather than kept.
     pub blank: bool,
@@ -343,6 +346,8 @@ struct MetaFile {
     on_send: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sent_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kept_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     blank: bool,
     created_at: DateTime<Utc>,
@@ -392,6 +397,7 @@ impl TryFrom<MetaFile> for Meta {
             file: file.file,
             on_send: file.on_send,
             sent_at: file.sent_at,
+            kept_at: file.kept_at,
             blank: file.blank,
             created_at: file.created_at,
             updated_at: file.updated_at,
@@ -425,6 +431,7 @@ impl From<Meta> for MetaFile {
             file: meta.file,
             on_send: meta.on_send,
             sent_at: meta.sent_at,
+            kept_at: meta.kept_at,
             blank: meta.blank,
             created_at: meta.created_at,
             updated_at: meta.updated_at,

@@ -94,31 +94,39 @@ the summary leaves out.
 ### Send from Draftmux
 
 When the user wants to send the message from Draftmux, or a skill tells you
-to hand the sending over, pass `--on-send` with the shell command that sends
-it. The user presses Send (⌘⇧↩) in Draftmux, which runs the command with
-`sh -c` in the draft's directory and the user's login-shell environment:
+to hand the sending over, pass `--on-send` with the shell command that takes
+the message. The user then picks one of three actions in Draftmux:
+
+- **Send** (⌘⇧↩) runs the command with `DRAFTMUX_ACTION=send`;
+- **Keep as Draft** (⌘⇧S) runs it with `DRAFTMUX_ACTION=draft`, for a
+  message left unsent at its destination;
+- **Cancel** (⌘.) runs nothing and hides Draftmux; the draft stays open
+  there.
+
+The command runs with `sh -c` in the draft's directory and the user's
+login-shell environment:
 
 - stdin is the body without frontmatter;
 - each frontmatter field is in `DRAFTMUX_FIELD_<NAME>` (upper case, `_` for
   anything but letters and digits: `to` is `DRAFTMUX_FIELD_TO`), unset when
   the draft has no such field;
-- `DRAFTMUX_DRAFT_ID` is the draft's ID.
+- `DRAFTMUX_DRAFT_ID` is the draft's ID and `DRAFTMUX_ACTION` the action.
 
 Read the fields from the variables rather than writing their values into the
-command, so the user's edits to them are sent. Single-quote the command: it
-runs later, without you. When it exits 0, Draftmux archives the draft and
-quits if no other draft is open; otherwise it shows the error and keeps the
-draft.
+command, so the user's edits to them are used. Single-quote the command: it
+runs later, without you. When it exits 0, Draftmux shows the last line it
+printed, archives the draft and quits if no other draft is open; otherwise it
+shows the error and keeps the draft.
 
 ```sh
-draftmux open --target letterbox --draft-file mail.md --on-send 'letterbox draft --to "$DRAFTMUX_FIELD_TO" --subject "$DRAFTMUX_FIELD_SUBJECT" --markdown - --queue'
+draftmux open --target letterbox --draft-file mail.md --on-send 'if [ "$DRAFTMUX_ACTION" = send ]; then set -- --queue; fi; letterbox draft --to "$DRAFTMUX_FIELD_TO" --subject "$DRAFTMUX_FIELD_SUBJECT" --markdown - "$@"'
 ```
 
-Then tell the user the draft is open and that Send in Draftmux sends it, and
-stop. You don't read it back or send it yourself: if the user later says the
-draft is done, `draftmux show --json` has `sent_at` once Send succeeded;
-without it, remind them of Send, or follow "Read it back" if they ask you to
-send it.
+Then tell the user the draft is open and that Send or Keep as Draft in
+Draftmux finishes it, and stop. You don't read it back or send it yourself:
+if the user later says the draft is done, `draftmux show --json` has
+`sent_at` after Send and `kept_at` after Keep as Draft; with neither, remind
+them of the actions, or follow "Read it back" if they ask you to send it.
 
 ## Draft fields
 

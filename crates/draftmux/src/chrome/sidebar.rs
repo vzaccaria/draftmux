@@ -709,7 +709,7 @@ impl Chrome {
     pub(super) fn archive(
         &mut self,
         id: &str,
-        toast: &'static str,
+        toast: impl Into<SharedString>,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {

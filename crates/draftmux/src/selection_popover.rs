@@ -203,7 +203,7 @@ pub fn init(cx: &mut App) {
             draft_editor.as_deref(),
         ),
         KeyBinding::new(
-            editor::secondary!("shift-enter"),
+            editor::secondary!("alt-enter"),
             ContinueOptions,
             draft_editor.as_deref(),
         ),
@@ -3418,6 +3418,7 @@ mod tests {
                 updated_at: Default::default(),
                 on_send: None,
                 sent_at: None,
+                kept_at: None,
             },
         };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3607,6 +3608,7 @@ mod tests {
                 updated_at: Default::default(),
                 on_send: None,
                 sent_at: None,
+                kept_at: None,
             },
         }
     }

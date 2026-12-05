@@ -83,11 +83,12 @@ pub struct Args {
     /// The summary read from stdin for `--summary`.
     #[arg(skip)]
     summary_text: Option<String>,
-    /// Shell command that sends the draft when the user presses Send
-    /// (⌘⇧↩) in the app. It runs with `sh -c` in the draft's directory and
+    /// Shell command that takes the draft when the user presses Send (⌘⇧↩)
+    /// or Keep as Draft (⌘⇧S) in the app, told which in `DRAFTMUX_ACTION`
+    /// (`send` or `draft`). It runs with `sh -c` in the draft's directory and
     /// the login shell's environment, reads the body without frontmatter on
     /// stdin and each frontmatter field in `DRAFTMUX_FIELD_<NAME>`. When it
-    /// succeeds the draft is archived.
+    /// succeeds the app shows its last line and archives the draft.
     #[arg(long, value_name = "COMMAND")]
     on_send: Option<String>,
 }

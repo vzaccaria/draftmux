@@ -2,6 +2,9 @@
 
 ## vz-v1.0.0-rc.2 (2026-12-05)
 
+- New: `draftmux open --no-session --draft-file <file>` opens a draft for a
+  tool that isn't an agent session, such as Letterbox: it works in the
+  current directory and its agent starts empty, with `--summary` as context.
 - Fixed: drafts and selection replies on omp now load your configured omp
   extensions, such as privacy guards, instead of running without them.
 - New: `draftmux open`, `show` and `save` find the session they are called

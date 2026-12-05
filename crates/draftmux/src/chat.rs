@@ -1234,14 +1234,19 @@ fn draft_context(draft: &Draft) -> DraftContext {
 /// For a draft started from a summary, the message that tells its agent so.
 fn summary_message(draft: &Draft) -> Option<String> {
     let summary = draft.meta.summary.as_deref()?;
-    let source = draft.meta.source.as_ref()?;
     // An opencode session or Antigravity conversation is no file the agent
-    // could read.
-    let transcript = matches!(
-        source.kind,
-        SourceKind::Pi | SourceKind::Omp | SourceKind::Claude
-    )
-    .then_some(source.path.as_path());
+    // could read, and a draft opened with `--no-session` has no source.
+    let transcript = draft
+        .meta
+        .source
+        .as_ref()
+        .filter(|source| {
+            matches!(
+                source.kind,
+                SourceKind::Pi | SourceKind::Omp | SourceKind::Claude
+            )
+        })
+        .map(|source| source.path.as_path());
     Some(draftmux_agent::summary_message(summary, transcript))
 }
 

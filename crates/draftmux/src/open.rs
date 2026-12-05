@@ -131,6 +131,20 @@ pub struct Args {
     /// succeeds the app shows its last line and archives the draft.
     #[arg(long, value_name = "COMMAND")]
     on_send: Option<String>,
+    /// Start the draft without a session to hand off from, for a tool that
+    /// isn't an agent, such as Letterbox. The draft works in the current
+    /// directory, its agent starts empty on `--backend` or the backend
+    /// Draftmux's settings give the directory, with `--summary` as its
+    /// context. Needs `--draft-file`.
+    #[arg(
+        long,
+        requires = "draft_file",
+        conflicts_with_all = [
+            "session_file", "source", "opencode_session", "agy_conversation",
+            "pi_agent_dir", "omp_profile",
+        ]
+    )]
+    no_session: bool,
 }
 
 impl Args {
@@ -220,7 +234,7 @@ pub fn main(args: Args) -> Result<u8> {
     let opencode = opencode_available;
     let settings = load_settings();
     let mut args = args;
-    if args.names_no_source() {
+    if args.names_no_source() && !args.no_session {
         args.fill_from(crate::here::current()?);
     }
     if args.summary {
@@ -560,6 +574,81 @@ impl Handoff {
     }
 }
 
+/// Creates a draft from `--draft-file` with no source session
+/// (`--no-session`): it works in the current directory, and its agent starts
+/// empty on `--backend`, else on the backend the settings give the directory,
+/// with the summary as its context.
+#[allow(clippy::too_many_arguments)]
+fn create_unsourced(
+    args: &Args,
+    store: &Store,
+    agents: &Agents,
+    settings: &Settings,
+    home: &Path,
+    text: String,
+    file: LinkedFile,
+    summary: Option<String>,
+) -> Result<Draft> {
+    let cwd = std::env::current_dir().context("reading the current directory")?;
+    let resolved = settings.resolve(&cwd, home);
+    let caller = std::env::var_os("CLAUDE_CONFIG_DIR");
+    let caller = caller.as_deref().map(Path::new);
+    let kind = match args.backend {
+        Some(BackendArg::Pi) => AgentKind::Pi,
+        Some(BackendArg::Omp) => AgentKind::Omp,
+        Some(BackendArg::Claude) => {
+            (agents.claude)().map_err(|err| anyhow!("can't start a Claude Code session: {err}"))?;
+            AgentKind::Claude
+        }
+        Some(BackendArg::Agy) => {
+            (agents.agy)().map_err(|err| anyhow!("can't start Antigravity: {err}"))?;
+            AgentKind::Agy
+        }
+        Some(BackendArg::Opencode) => AgentKind::Opencode,
+        None => crate::edit::agent_kind(
+            &resolved,
+            &crate::edit::Env {
+                home,
+                claude: agents.claude,
+                agy: agents.agy,
+                claude_config_dir: caller,
+            },
+        ),
+    };
+    let opencode = match kind {
+        AgentKind::Opencode => Some((agents.opencode)().map_err(|err| anyhow!("{err}"))?),
+        _ => None,
+    };
+    let target = match args.target {
+        Some(target) => target,
+        None if is_repository_markdown(&file.path) => Target::GithubFile,
+        None => resolved.target.value,
+    };
+    let new = NewDraft {
+        target,
+        title: String::new(),
+        source: None,
+        cwd: cwd.clone(),
+        note: None,
+        summary,
+        settings: session::draft_settings(&resolved, kind),
+        text,
+        file: Some(file),
+        on_send: args.on_send.clone(),
+    };
+    store.create_with_session(new, |dir| {
+        session::empty(
+            kind,
+            &cwd,
+            &dir.session_dir(),
+            &resolved,
+            home,
+            caller,
+            opencode.as_ref(),
+        )
+    })
+}
+
 /// `settings` are resolved for the source session's directory and kept in
 /// the draft. Unless they set a drafting model, a pi or omp source continues
 /// on its own model, a Claude Code source converted to pi or omp on the
@@ -593,6 +682,10 @@ fn create(args: &Args, store: &Store, agents: &Agents, settings: &Settings) -> R
         None => (String::new(), None),
     };
     let home = std::env::home_dir().context("no home directory")?;
+    if args.no_session {
+        let file = file.expect("clap requires --draft-file with --no-session");
+        return create_unsourced(args, store, agents, settings, &home, text, file, summary);
+    }
     let (handoff, resolved, plan) = find(args, agents, settings, &home, summary.is_some())?;
     let on_omp = plan.agent() == AgentKind::Omp;
     if args.omp_profile.is_some() && !on_omp {
@@ -1964,6 +2057,62 @@ cat > /dev/null
     }
 
     #[test]
+    fn no_session_starts_an_empty_session_in_the_current_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().join("drafts"));
+        let mail = tmp.path().join("mail.md");
+        fs::write(&mail, "---\nto: \"Ada\"\n---\n\nCiao\n").unwrap();
+
+        let args = parse(&[
+            "--no-session",
+            "--draft-file",
+            mail.to_str().unwrap(),
+            "--backend",
+            "pi",
+            "--target",
+            "letterbox",
+            "--on-send",
+            "letterbox outbox submit",
+            "--summary",
+        ]);
+        let args = with_summary(args, "Ada asked about the plan.");
+        let draft = create(
+            &args,
+            &store,
+            &no_pi,
+            &no_claude,
+            &no_agy,
+            &Settings::default(),
+        )
+        .unwrap();
+
+        let meta = store.load(&draft.id).unwrap().meta;
+        assert!(meta.source.is_none() && !meta.is_sample() && !meta.blank);
+        assert!(!meta.first_draft_pending);
+        assert_eq!(meta.cwd, std::env::current_dir().unwrap());
+        assert_eq!(meta.target, Target::Letterbox);
+        assert_eq!(meta.summary.as_deref(), Some("Ada asked about the plan."));
+        assert_eq!(meta.on_send.as_deref(), Some("letterbox outbox submit"));
+        assert_eq!(meta.file.as_ref().unwrap().path, mail);
+        assert_eq!(
+            store.read_text(&draft.id).unwrap(),
+            "---\nto: \"Ada\"\n---\n\nCiao\n"
+        );
+        let file = meta.pi().unwrap().session_file.clone().unwrap();
+        assert!(file.starts_with(draft.session_dir()));
+    }
+
+    #[test]
+    fn no_session_needs_a_draft_file_and_no_source() {
+        let parse = |argv: &[&str]| {
+            Cli::try_parse_from(std::iter::once("open").chain(argv.iter().copied()))
+        };
+        assert!(parse(&["--no-session"]).is_err());
+        assert!(parse(&["--no-session", "--draft-file", "m.md", "s.jsonl"]).is_err());
+        assert!(parse(&["--no-session", "--draft-file", "m.md"]).is_ok());
+    }
+
+    #[test]
     fn a_summary_starts_a_fresh_claude_session_without_a_snapshot() {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("project");
@@ -2323,7 +2472,8 @@ cat > /dev/null
         use Plan::*;
         use Refusal::*;
         use SourceKind as S;
-        let cases: [(S, Option<B>, Set, bool, Result<Plan, Refusal>); 16] = [
+        type Case = (S, Option<B>, Set, bool, Result<Plan, Refusal>);
+        let cases: [Case; 16] = [
             (S::Omp, None, Set::Pi, false, Ok(OmpFork)),
             (S::Omp, None, Set::SameAsSource, false, Ok(OmpFork)),
             (S::Omp, None, Set::Omp, false, Ok(OmpFork)),
